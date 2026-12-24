@@ -4,7 +4,7 @@
       <div class="sidebar-header">
         <div class="logo">
           <div class="logo-icon">
-            <img src="/images/Admin_Icons/System.png" class="system-icon" alt="system" />
+            <img src="/images/brand/logo-mark-128.webp" class="system-icon" alt="萌宠智伴" />
           </div>
           <div class="logo-info">
             <span class="logo-title">管理员端</span>
@@ -40,10 +40,7 @@
           </div>
           <div class="nav-items">
             <router-link to="/admin/daily-forum" class="nav-item" :class="{ active: route.path === '/admin/daily-forum' }">
-              <span>日常论坛</span>
-            </router-link>
-            <router-link to="/admin/subject-forum" class="nav-item" :class="{ active: route.path === '/admin/subject-forum' }">
-              <span>学科论坛</span>
+              <span>论坛管理</span>
             </router-link>
           </div>
         </div>
@@ -66,22 +63,15 @@
           </div>
         </div>
 
-        <div class="nav-group">
-          <div class="nav-title">
-            <img src="/images/Admin_Icons/points.svg" class="nav-icon-img" alt="points" />
-            <span>积分管理</span>
-          </div>
-          <div class="nav-items">
-            <router-link to="/admin/points" class="nav-item" :class="{ active: route.path === '/admin/points' }">
-              <span>积分概览</span>
-            </router-link>
-          </div>
-        </div>
+        <!-- 经验概览已并入「首页」：经验规则、班级排名与真实趋势都在首页，不再单独占导航位 -->
       </nav>
 
       <div class="sidebar-footer">
         <div class="user-card">
-          <div class="user-avatar">{{ store.user?.name?.charAt(0) || 'A' }}</div>
+          <div class="user-avatar">
+            <img v-if="avatarUrl" :src="avatarUrl" alt="头像" />
+            <span v-else>{{ avatarChar }}</span>
+          </div>
           <div class="user-info">
             <span class="user-name">{{ store.user?.name || store.user?.username || '管理员' }}</span>
             <span class="user-role">管理员</span>
@@ -109,33 +99,33 @@
 
           <el-popover placement="bottom" :width="300" trigger="click">
             <template #reference>
-              <div class="icon-btn">
-                <span class="dot"></span>
-              </div>
+              <el-badge :value="noticeCount" :hidden="noticeCount === 0" class="icon-badge" :offset="[-2, 2]">
+                <div class="icon-btn">
+                  <el-icon class="notif-bell"><Promotion /></el-icon>
+                </div>
+              </el-badge>
             </template>
             <div class="notification-panel">
               <div class="notif-header">
                 <span>通知</span>
-                <span class="mark">全部已读</span>
+                <span class="mark" :class="{ disabled: noticeCount === 0 }" @click="markAllRead">全部已读</span>
               </div>
-              <div class="notif-item">
-                <div class="notif-icon warning">⚠</div>
+              <div v-if="!notices.length" class="notif-empty">暂无通知</div>
+              <div v-for="item in notices" :key="item.id" class="notif-item">
+                <div class="notif-icon" :class="item.type">{{ item.icon }}</div>
                 <div class="notif-content">
-                  <p>学生积分异常提醒</p>
-                  <span>3分钟前</span>
-                </div>
-              </div>
-              <div class="notif-item">
-                <div class="notif-icon success">✓</div>
-                <div class="notif-content">
-                  <p>新帖子审核通过</p>
-                  <span>10分钟前</span>
+                  <p>{{ item.title }}</p>
+                  <span>{{ item.time }}</span>
                 </div>
               </div>
             </div>
           </el-popover>
 
           <div class="user-badge">
+            <div class="user-badge-avatar">
+              <img v-if="avatarUrl" :src="avatarUrl" alt="头像" />
+              <span v-else>{{ avatarChar }}</span>
+            </div>
             <span class="user-badge-name">{{ store.user?.name || store.user?.username || '管理员' }}</span>
           </div>
         </div>
@@ -149,9 +139,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAppStore } from '../../stores/app'
+import { Promotion } from '@element-plus/icons-vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -169,13 +160,31 @@ const pageTitle = computed(() => {
     '/admin/teachers': '教师管理',
     '/admin/daily-forum': '日常论坛',
     '/admin/subject-forum': '学科论坛',
-    '/admin/points': '积分概览',
+    '/admin/points': '经验概览',
     '/admin/ai-courses': 'AI 课程库',
     '/admin/ai-overview': 'AI 使用总览',
     '/admin/ai-reviews': 'AI 内容审核',
   }
   return (route.meta?.title as string) || pathMap[route.path] || '管理员端'
 })
+
+// 头像：优先用后端返回的头像，其次取姓名首字，管理员兜底显示「系」
+const avatarUrl = computed(() => (store.user as any)?.avatar || '')
+const avatarChar = computed(() => {
+  const name = (store.user?.name || store.user?.username || '').trim()
+  if (name) return name.charAt(0).toUpperCase()
+  return store.user?.role === 'admin' ? '系' : '管'
+})
+
+// 顶部通知：未读数量驱动小喇叭上的角标
+const notices = ref([
+  { id: 1, type: 'warning', icon: '⚠', title: '学生经验异常提醒', time: '3分钟前', read: false },
+  { id: 2, type: 'success', icon: '✓', title: '新帖子审核通过', time: '10分钟前', read: false },
+])
+const noticeCount = computed(() => notices.value.filter(n => !n.read).length)
+const markAllRead = () => {
+  notices.value.forEach(n => { n.read = true })
+}
 </script>
 
 <style>
@@ -271,7 +280,9 @@ a { text-decoration: none; }
   background: rgba(255,255,255,0.3); border-radius: 10px;
   display: flex; align-items: center; justify-content: center;
   font-size: 14px; font-weight: 600;
+  overflow: hidden; flex: 0 0 auto;
 }
+.user-avatar img { width: 100%; height: 100%; object-fit: cover; }
 .user-info { flex: 1; display: flex; flex-direction: column; }
 .user-name { font-size: 13px; font-weight: 600; }
 .user-role { font-size: 11px; color: rgba(255,255,255,0.6); }
@@ -301,19 +312,25 @@ a { text-decoration: none; }
   width: 140px; font-size: 13px; color: #333;
 }
 .search-bar input::placeholder { color: #acb6f3; }
+.icon-badge { display: inline-flex; }
 .icon-btn {
   width: 40px; height: 40px;
   background: #f7f3e5; border-radius: 10px;
   display: flex; align-items: center; justify-content: center;
   cursor: pointer; position: relative; transition: all 0.3s;
+  color: #8985cf;
 }
-.icon-btn:hover { background: #acb6f3; }
-.bell-icon { font-size: 18px; }
-.dot {
-  position: absolute; top: 8px; right: 8px;
-  width: 8px; height: 8px; background: #f48d45; border-radius: 50%;
+.icon-btn:hover { background: #acb6f3; color: #fff; }
+.notif-bell { font-size: 19px; }
+.user-badge { display: flex; align-items: center; gap: 8px; font-size: 14px; color: #333; font-weight: 500; }
+.user-badge-avatar {
+  width: 32px; height: 32px; border-radius: 50%;
+  background: #8985cf; color: #fff;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 13px; font-weight: 600;
+  overflow: hidden; flex: 0 0 auto;
 }
-.user-badge { font-size: 14px; color: #333; font-weight: 500; }
+.user-badge-avatar img { width: 100%; height: 100%; object-fit: cover; }
 .user-badge-name { color: #8985cf; }
 
 .notification-panel { padding: 0; }
@@ -323,6 +340,9 @@ a { text-decoration: none; }
   font-size: 14px; font-weight: 600; color: #333;
 }
 .mark { font-size: 12px; color: #acb6f3; cursor: pointer; }
+.mark:hover { color: #8985cf; }
+.mark.disabled { color: #ccc; cursor: default; }
+.notif-empty { padding: 28px 16px; text-align: center; font-size: 13px; color: #999; }
 .notif-item {
   display: flex; align-items: flex-start; gap: 12px;
   padding: 14px 16px; border-bottom: 1px solid #f0ebe3;

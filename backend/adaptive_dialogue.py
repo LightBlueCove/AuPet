@@ -20,6 +20,32 @@ BOUNDARIES = (
     '如当前表达涉及迫切人身危险，应直接、温和地关心安全并建议联系可信任的大人，不为委婉而回避。'
 )
 
+# 脚手架三档：直接复用 CHOICES['scaffold'] 的枚举，不引入新的策略字段。
+# question → L1（先反问）；hint / example → L2（给提示或类比）；
+# 学生已经尝试过（说了尝试类的话，或本轮之前已问过 ≥2 轮）才升到 L3（才讲解）。
+SCAFFOLD_LEVELS = {
+    'L1': ('L1 先反问', '这一轮只反问一个问题，确认学生到底想弄清什么；不解释、不给结论。'),
+    'L2': ('L2 给提示', '给一个方向、一个类比或一个最小例子，仍不说结论，并请学生动手去验证。'),
+    'L3': ('L3 才讲解', '学生已经尝试过或明确卡住，可以给完整解释；结尾必须请他用自己的话复述一句或举一个反例。'),
+}
+BASE_LEVEL = {'question': 'L1', 'hint': 'L2', 'example': 'L2'}
+ATTEMPT_WORDS = ('我试', '我做了', '我跑', '我查', '我猜', '我算', '不会', '卡住',
+                 '不明白', '看不懂', '错在哪', '为什么不对', '还是没')
+
+
+def scaffold_level(scene, context, current, selected):
+    """把已有 scaffold 枚举翻译成 L1/L2/L3，返回本轮的层级说明（非 learning 场景返回空串）。"""
+    if scene != 'learning':
+        return ''
+    level = BASE_LEVEL.get(selected.get('scaffold'), 'L2')
+    tried = any(word in (current or '') for word in ATTEMPT_WORDS)
+    own_turns = len([m for m in (context.get('interactions') or []) if m.get('role') == 'user'])
+    if tried or own_turns >= 2:
+        level = 'L3'
+    name, rule = SCAFFOLD_LEVELS[level]
+    return f'\n本轮脚手架层级：{name}。{rule}'
+
+
 
 def recent_context(query, sid, scene):
     """Small window, no names, no other scene's private conversations."""
@@ -75,4 +101,6 @@ def guidance(call_model, context, scene, grade, current):
                     selected[key] = value
     except Exception:
         pass
-    return BOUNDARIES + '\n本轮交流方式：' + ''.join(CHOICES[k][v] for k, v in selected.items())
+    return (BOUNDARIES
+            + '\n本轮交流方式：' + ''.join(CHOICES[k][v] for k, v in selected.items())
+            + scaffold_level(scene, context, current, selected))

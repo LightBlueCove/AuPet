@@ -424,38 +424,6 @@ INSERT INTO `picture_books` VALUES (94,1,'什么是人工智能','什么是人�
 UNLOCK TABLES;
 
 --
--- Table structure for table `point_goods`
---
-
-DROP TABLE IF EXISTS `point_goods`;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
-CREATE TABLE `point_goods` (
-  `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
-  `name` varchar(100) COLLATE utf8mb4_general_ci NOT NULL COMMENT '商品名称',
-  `description` text COLLATE utf8mb4_general_ci COMMENT '商品描述',
-  `image_url` varchar(255) COLLATE utf8mb4_general_ci DEFAULT NULL COMMENT '商品图片URL',
-  `points_price` int NOT NULL COMMENT '所需积分',
-  `stock` int DEFAULT '0' COMMENT '库存数量',
-  `category` varchar(50) COLLATE utf8mb4_general_ci DEFAULT NULL COMMENT '商品分类',
-  `is_active` tinyint DEFAULT '1' COMMENT '是否上架',
-  `created_at` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-  `updated_at` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
-  PRIMARY KEY (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=15 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='积分商品表';
-/*!40101 SET character_set_client = @saved_cs_client */;
-
---
--- Dumping data for table `point_goods`
---
-
-LOCK TABLES `point_goods` WRITE;
-/*!40000 ALTER TABLE `point_goods` DISABLE KEYS */;
-INSERT INTO `point_goods` VALUES (1,'Pie','酥脆香甜的派，是学生党最爱的下午茶','/images/foodimage/pie.jpg',50,100,'零食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(2,'Hotpot','热气腾腾的火锅，和朋友分享超快乐','/images/foodimage/hotpot.jpg',80,50,'正餐',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(3,'Dumpling','皮薄馅大的饺子，暖胃又暖心','/images/foodimage/dumpling.jpg',40,120,'正餐',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(4,'Eggtart','奶香浓郁的蛋挞，一口下去超治愈','/images/foodimage/eggtart.jpg',60,80,'零食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(5,'Cookie','酥脆可口的曲奇，课间解馋必备','/images/foodimage/cookie.jpg',70,90,'零食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(6,'Jerky','嚼劲十足的肉干，追剧必备零食','/images/foodimage/jerky.jpg',45,70,'零食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(7,'Can','清爽解腻的罐装饮料，冰镇更好喝','/images/foodimage/can.jpg',35,150,'饮品',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(8,'Vagetables','新鲜健康的蔬菜沙拉，低卡又营养','/images/foodimage/vagetables.jpg',90,60,'轻食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(9,'Chicken','鲜嫩多汁的烤鸡，香到流口水','/images/foodimage/chicken.jpg',30,110,'正餐',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(10,'Bread','松软香甜的面包，早餐的绝佳选择','/images/foodimage/bread.jpg',75,85,'主食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(11,'Shaomai','皮薄馅多的烧麦，早餐来一个超满足','/images/foodimage/shaomai.jpg',25,130,'主食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(12,'Beef','肉质鲜嫩的牛肉，补充能量的首选','/images/foodimage/beef.jpg',35,75,'正餐',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(13,'Fish','鲜嫩无刺的鱼肉，营养又美味','/images/foodimage/fish.jpg',85,55,'正餐',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(14,'Dogfood','专为小宠物准备的粮，营养均衡又美味','/images/foodimage/dogfood.jpg',100,40,'宠物',1,'2026-04-28 20:26:18','2026-04-28 20:26:18');
-/*!40000 ALTER TABLE `point_goods` ENABLE KEYS */;
-UNLOCK TABLES;
-
---
 -- Table structure for table `point_records`
 --
 
@@ -870,3 +838,31 @@ UNLOCK TABLES;
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
 -- Dump completed on 2026-04-28 22:40:29
+
+
+-- ============================================================
+-- 2026-12-24 新增表：inquiry_questions（学生端「我的问题」）
+-- 学生把一句话问题存成问题卡，可带自己的猜想、可标状态，并记录验证小测成绩。
+-- ============================================================
+DROP TABLE IF EXISTS `inquiry_questions`;
+CREATE TABLE `inquiry_questions` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `student_id` int NOT NULL,
+  `course_id` int NOT NULL DEFAULT '0',
+  `course_title` varchar(200) NOT NULL DEFAULT '',
+  `question` varchar(500) NOT NULL,
+  `guess` varchar(500) NOT NULL DEFAULT '',
+  `status` enum('open','resolved','parked') NOT NULL DEFAULT 'open',
+  `verify_score` int DEFAULT NULL,
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  `resolved_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_question_student` (`student_id`,`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+LOCK TABLES `inquiry_questions` WRITE;
+INSERT INTO `inquiry_questions` VALUES (1,1,'Python数据分析',0,'为什么 AI 认不出画反的猫？','我猜它只学过正着放的猫，没见过倒过来的。','resolved',50,'2026-12-24 00:26:07','2026-12-24 00:26:07','2026-12-24 00:26:07');
+INSERT INTO `inquiry_questions` VALUES (3,1,0,'','为什么 AI 会把猫认成狗？','','parked',NULL,'2026-12-24 00:47:57','2026-12-24 00:48:56',NULL);
+INSERT INTO `inquiry_questions` VALUES (4,1,0,'','为什么 AI 会把猫认成狗？','','open',50,'2026-12-24 00:48:56','2026-12-24 00:49:09',NULL);
+UNLOCK TABLES;

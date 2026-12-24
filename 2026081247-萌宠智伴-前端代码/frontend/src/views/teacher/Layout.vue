@@ -2,6 +2,7 @@
   <div class="app-container">
     <header class="top-header">
       <div class="header-left">
+        <img class="brand-mark" src="/images/brand/logo-mark-128.webp" alt="萌宠智伴" />
         <span class="logo-text">教师工作台</span>
       </div>
       <div class="header-right">
@@ -11,9 +12,6 @@
           </el-badge>
           <span>学习关怀</span>
         </button>
-        <el-badge :value="5" class="icon-badge">
-          <el-icon class="header-icon"><Message /></el-icon>
-        </el-badge>
         <el-dropdown @command="handleCommand">
           <div class="user-info">
             <el-avatar :size="32" src="https://cube.elemecdn.com/0/88/03b0d39583f48206768a7534e55bcpng.png" />
@@ -24,8 +22,7 @@
           </div>
           <template #dropdown>
             <el-dropdown-menu>
-              <el-dropdown-item command="profile">个人设置</el-dropdown-item>
-              <el-dropdown-item divided command="logout">退出登录</el-dropdown-item>
+              <el-dropdown-item command="logout">退出登录</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
@@ -43,7 +40,7 @@
           <div class="nav-group">
             <router-link to="/teacher/points" class="nav-item" :class="{ active: route.path === '/teacher/points' }">
               <el-icon><Coin /></el-icon>
-              <span>积分管理</span>
+              <span>经验管理</span>
             </router-link>
             <router-link to="/teacher/classes" class="nav-item" :class="{ active: route.path === '/teacher/classes' }">
               <el-icon><OfficeBuilding /></el-icon>
@@ -59,11 +56,6 @@
           <router-link to="/teacher/role-network" class="nav-item" :class="{ active: route.path === '/teacher/role-network' }">
             <el-icon><Connection /></el-icon>
             <span>群体智能角色网络</span>
-          </router-link>
-
-          <router-link to="/teacher/trend-prediction" class="nav-item" :class="{ active: route.path === '/teacher/trend-prediction' }">
-            <el-icon><DataLine /></el-icon>
-            <span>群体趋势预测</span>
           </router-link>
 
           <router-link to="/teacher/intervention" class="nav-item" :class="{ active: route.path === '/teacher/intervention' }">
@@ -94,10 +86,6 @@
               <el-icon><Notebook /></el-icon>
               <span>AI 课程内容</span>
             </router-link>
-            <router-link to="/teacher/ai-book-assets" class="nav-item" :class="{ active: route.path === '/teacher/ai-book-assets' }">
-              <el-icon><PictureFilled /></el-icon>
-              <span>照片绘本素材</span>
-            </router-link>
           </div>
         </nav>
       </aside>
@@ -125,8 +113,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { useAppStore } from '../../stores/app'
 import {
   HomeFilled, Coin, OfficeBuilding, UserFilled, Connection,
-  DataLine, WarningFilled, ChatDotSquare, Bell, Message, FolderOpened,
-  DataAnalysis, ChatLineRound, Notebook, PictureFilled
+  WarningFilled, ChatDotSquare, Bell, FolderOpened,
+  DataAnalysis, ChatLineRound, Notebook
 } from '@element-plus/icons-vue'
 
 const route = useRoute()
@@ -156,9 +144,7 @@ onUnmounted(() => {
 })
 
 const handleCommand = (command: string) => {
-  if (command === 'profile') {
-    router.push('/teacher/settings')
-  } else if (command === 'logout') {
+  if (command === 'logout') {
     store.logout()
     router.push('/login')
   }
@@ -167,18 +153,16 @@ const handleCommand = (command: string) => {
 const pageTitle = computed(() => {
   const pathMap: Record<string, string> = {
     '/teacher': '工作台',
-    '/teacher/points': '积分管理',
+    '/teacher/points': '经验管理',
     '/teacher/classes': '班级管理',
     '/teacher/group-roles': '群体智能角色管理',
     '/teacher/role-network': '群体智能角色网络',
-    '/teacher/trend-prediction': '群体趋势预测',
     '/teacher/intervention': '干预管理',
     '/teacher/forum': '交流论坛',
     '/teacher/materials': '资料管理',
     '/teacher/ai-board': 'AI 学习看板',
     '/teacher/ai-chat-monitor': '对话查看与关注',
     '/teacher/ai-course-content': 'AI 课程内容',
-    '/teacher/ai-book-assets': '照片绘本素材',
   }
   return pathMap[route.path] || '教师工作台'
 })
@@ -207,7 +191,14 @@ const pageTitle = computed(() => {
   border-bottom: 1px solid #6d6aab;
 }
 
-.header-left { display: flex; align-items: center; }
+.header-left { display: flex; align-items: center; gap: 10px; }
+.brand-mark {
+  display: block;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  box-shadow: 0 4px 10px -6px rgba(60, 45, 32, 0.6);
+}
 .logo-text { font-size: 18px; font-weight: 600; color: #f7f3e5; }
 
 .header-right { display: flex; align-items: center; gap: 16px; }

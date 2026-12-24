@@ -18,7 +18,7 @@
 
       <div class="wallet-box">
         <div class="stat-box">
-          <div class="stat-label">总积分</div>
+          <div class="stat-label">总经验</div>
           <div class="stat-value">{{ totalScore.toLocaleString() }}</div>
         </div>
         <div class="stat-icon">
@@ -31,21 +31,21 @@
       <div class="row">
         <el-card shadow="never" class="card card-violet">
           <template #header>
-            <div class="card-title">日常问题 vs 学科问题占比</div>
+            <div class="card-title">论坛问题分布（日常 / 学科）</div>
           </template>
           <div ref="questionChartRef" class="chart-full"></div>
         </el-card>
 
         <el-card shadow="never" class="card card-purple">
           <template #header>
-            <div class="card-title">学生行为合规率</div>
+            <div class="card-title">AI 内容审核合规率 · 共 {{ reviewedCount }} 条审核</div>
           </template>
           <div ref="gaugeChartRef" class="chart-full"></div>
         </el-card>
 
         <el-card shadow="never" class="card card-lavender">
           <template #header>
-            <div class="card-title">所有班级整体活跃度</div>
+            <div class="card-title">各班级近 30 天活跃率</div>
           </template>
           <div ref="radarChartRef" class="chart-full"></div>
         </el-card>
@@ -54,14 +54,14 @@
       <div class="row">
         <el-card shadow="never" class="card card-indigo">
           <template #header>
-            <div class="card-title">每日任务完成数</div>
+            <div class="card-title">近 7 天学习记录分布（按类型）</div>
           </template>
           <div ref="progressChartRef" class="chart-full"></div>
         </el-card>
 
         <el-card shadow="never" class="card card-large card-blue heatmap-card">
           <template #header>
-            <div class="card-title">每日在线人数分布</div>
+            <div class="card-title">近 30 天活跃时段分布（对话 + 学习记录）</div>
           </template>
           <div ref="heatmapAllChartRef" class="chart-heatmap"></div>
         </el-card>
@@ -82,7 +82,7 @@
             <div v-for="item in classScores" :key="item.class" class="score-item" :class="{ topScore: item.score === maxScore }">
               <div class="score-name">{{ item.class }}</div>
               <el-progress :percentage="maxScore ? Math.round(item.score / maxScore * 100) : 0" :color="getScoreColor(maxScore ? item.score / maxScore * 100 : 0)" :stroke-width="14" />
-              <div class="score-num">{{ item.score }}分</div>
+              <div class="score-num">{{ item.score }}经验</div>
             </div>
           </div>
         </el-card>
@@ -91,16 +91,33 @@
       <div class="row">
         <el-card shadow="never" class="card card-sky">
           <template #header>
-            <div class="card-title">积分总趋势</div>
+            <div class="card-title">经验总趋势（近 7 天净变化）</div>
           </template>
           <div ref="trendChartRef" class="chart-full"></div>
         </el-card>
 
         <el-card shadow="never" class="card card-orange-grad">
           <template #header>
-            <div class="card-title">班级总积分排名</div>
+            <div class="card-title">班级总经验排名</div>
           </template>
           <div ref="classRankChartRef" class="chart-full"></div>
+        </el-card>
+      </div>
+
+      <div class="row full-row">
+        <el-card shadow="never" class="card score-card rule-card">
+          <template #header>
+            <div class="card-title">经验加减规则（原「经验概览」并入本页）</div>
+          </template>
+          <div class="rule-grid">
+            <div v-for="r in rules" :key="r.id" class="rule-item">
+              <span class="rule-name">{{ r.name }}</span>
+              <span class="rule-pts" :class="r.type === 'add' ? 'is-add' : 'is-cut'">
+                {{ r.type === 'add' ? (r.points === 0 ? '按需加' : '+' + r.points) : '-' + r.points }}
+              </span>
+            </div>
+            <p v-if="!rules.length" class="rule-empty">还没有配置经验规则。</p>
+          </div>
         </el-card>
       </div>
     </div>
@@ -129,21 +146,21 @@ const classScores = ref<{ class: string; score: number }[]>([])
 
 const questionDistribution = ref<Record<string, number>>({})
 const behaviorCompliance = ref(0)
-const classActivity = ref<Record<string, number>>({})
+const reviewedCount = ref(0)
+const classActivity = ref<{ name: string; value: number; students: number; active: number }[]>([])
+const recordSeries = ref<{ days: string[]; series: { name: string; data: number[] }[] }>({ days: [], series: [] })
+const activeHours = ref<{ hours: string[]; days: string[]; data: number[][] }>({ hours: [], days: [], data: [] })
+const rules = ref<{ id: number; name: string; type: string; points: number }[]>([])
 const trendData = ref<{ day: string; value: number }[]>([])
 const classRankData = ref<{ class: string; points: number }[]>([])
 
 const questionColorMap: Record<string, string> = {
   'daily': '#9575cd',
-  '语文': '#f48d45',
-  '数学': '#f4bb6e',
-  '英语': '#acb6f3',
-  '科学': '#8985cf',
-  '体育': '#7c6ccc',
-  '美术': '#5a52b8'
+  'subject': '#f48d45',
 }
 const questionNameMap: Record<string, string> = {
-  'daily': '日常问题'
+  'daily': '日常问题',
+  'subject': '学科问题',
 }
 
 const getScoreColor = (score: number) => {
@@ -172,12 +189,17 @@ const initTrendChart = () => {
   if (!trendChartRef.value) return
   const chart = echarts.init(trendChartRef.value)
   chartsInstance.push(chart)
+  const hasData = trendData.value.some(d => d.value !== 0)
   chart.setOption({
     tooltip: { trigger: 'axis' },
+    graphic: hasData ? [] : [{
+      type: 'text', left: 'center', top: 'middle',
+      style: { text: '近 7 天没有经验流水', fill: '#9a94b8', fontSize: 13 }
+    }],
     grid: { left: 40, right: 20, bottom: 30, top: 20 },
     xAxis: { type: 'category', data: trendData.value.map(d => d.day), axisLine: { lineStyle: { color: '#8985cf' } }, axisLabel: { color: '#8985cf', fontSize: 10 } },
     yAxis: { type: 'value', axisLine: { lineStyle: { color: '#8985cf' } }, axisLabel: { color: '#8985cf' }, splitLine: { lineStyle: { color: 'rgba(137,133,207,0.2)' } } },
-    series: [{ name: '积分', type: 'line', smooth: true, data: trendData.value.map(d => d.value), lineStyle: { color: '#8985cf', width: 3 }, areaStyle: { color: 'rgba(137,133,207,0.2)' } }]
+    series: [{ name: '经验净变化', type: 'line', smooth: true, data: trendData.value.map(d => d.value), lineStyle: { color: '#8985cf', width: 3 }, areaStyle: { color: 'rgba(137,133,207,0.2)' } }]
   })
 }
 
@@ -185,17 +207,19 @@ const initQuestionChart = () => {
   if (!questionChartRef.value) return
   const chart = echarts.init(questionChartRef.value)
   chartsInstance.push(chart)
+  const data = Object.entries(questionDistribution.value).map(([key, value]) => ({
+    value: Number(value) || 0,
+    name: questionNameMap[key] || key,
+    itemStyle: { color: questionColorMap[key] || '#b9b2d8' }
+  }))
   chart.setOption({
-    tooltip: { trigger: 'item' },
-    legend: { show: false },
-    series: [{ 
-      type: 'pie', radius: ['45%', '75%'], 
-      label: { show: true, position: 'outside', fontSize: 14, color: '#333', lineHeight: 18, formatter: (params: any) => `${params.name} ${params.percent}%` },
-      data: Object.entries(questionDistribution.value).map(([key, value]) => ({
-        value: Number(value) || 0,
-        name: questionNameMap[key] || key,
-        itemStyle: { color: questionColorMap[key] || '#999' }
-      }))
+    tooltip: { trigger: 'item', formatter: '{b}: {c} 条 ({d}%)' },
+    legend: { bottom: 0, textStyle: { color: '#5b5473', fontSize: 12 }, itemWidth: 10, itemHeight: 10 },
+    series: [{
+      type: 'pie', radius: ['40%', '64%'], center: ['50%', '44%'],
+      label: { show: true, position: 'inside', fontSize: 12, fontWeight: 'bold', color: '#fff', formatter: '{d}%' },
+      labelLine: { show: false },
+      data: data.length ? data : [{ value: 1, name: '暂无帖子', itemStyle: { color: '#ded8ea' } }]
     }]
   })
 }
@@ -217,21 +241,18 @@ const initDailyPostChart = () => {
   if (!progressChartRef.value) return
   const chart = echarts.init(progressChartRef.value)
   chartsInstance.push(chart)
+  const palette = ['#f48d45', '#f4bb6e', '#acb6f3', '#8985cf', '#7c6ccc', '#5a52b8']
+  const series = recordSeries.value.series.map((s, i) => ({
+    name: s.name, type: 'bar', stack: 'total', data: s.data,
+    itemStyle: { color: palette[i % palette.length] },
+  }))
   chart.setOption({
     tooltip: { trigger: 'axis' },
-    legend: { data: ['语文', '数学', '英语', '科学', '体育', '美术', '阅读'], top: 0, textStyle: { fontSize: 11 } },
+    legend: { data: series.map(s => s.name), top: 0, textStyle: { fontSize: 11 } },
     grid: { left: 40, right: 20, bottom: 30, top: 28 },
-    xAxis: { type: 'category', data: ['周一', '周二', '周三', '周四', '周五', '周六', '周日'], axisLine: { lineStyle: { color: '#5c6bc0' } }, axisLabel: { color: '#283593' } },
+    xAxis: { type: 'category', data: recordSeries.value.days, axisLine: { lineStyle: { color: '#5c6bc0' } }, axisLabel: { color: '#283593' } },
     yAxis: { type: 'value', axisLine: { lineStyle: { color: '#5c6bc0' } }, axisLabel: { color: '#283593' }, splitLine: { lineStyle: { color: 'rgba(92,107,192,0.2)' } } },
-    series: [
-      { name: '语文', type: 'bar', stack: 'total', data: [8, 10, 6, 12, 14, 11, 9], itemStyle: { color: '#f48d45' } },
-      { name: '数学', type: 'bar', stack: 'total', data: [10, 12, 8, 14, 16, 12, 10], itemStyle: { color: '#f4bb6e' } },
-      { name: '英语', type: 'bar', stack: 'total', data: [6, 8, 5, 10, 12, 9, 7], itemStyle: { color: '#f7f3e5' } },
-      { name: '科学', type: 'bar', stack: 'total', data: [5, 7, 4, 8, 10, 7, 6], itemStyle: { color: '#acb6f3' } },
-      { name: '体育', type: 'bar', stack: 'total', data: [4, 6, 3, 7, 8, 6, 5], itemStyle: { color: '#8985cf' } },
-      { name: '美术', type: 'bar', stack: 'total', data: [3, 5, 2, 6, 7, 5, 4], itemStyle: { color: '#7c6ccc' } },
-      { name: '阅读', type: 'bar', stack: 'total', data: [2, 4, 2, 5, 6, 4, 3], itemStyle: { color: '#5a52b8' } }
-    ]
+    series: series.length ? series : [{ name: '暂无记录', type: 'bar', data: [0, 0, 0, 0, 0, 0, 0], itemStyle: { color: '#c9c4e6' } }]
   })
 }
 
@@ -239,21 +260,27 @@ const initRadarChart = () => {
   if (!radarChartRef.value) return
   const chart = echarts.init(radarChartRef.value)
   chartsInstance.push(chart)
+  const items = classActivity.value.length
+    ? classActivity.value
+    : [{ name: '暂无班级数据', value: 0, students: 0, active: 0 }]
   chart.setOption({
-    radar: { 
-      radius: '80%', center: ['50%', '50%'],
-      indicator: [
-        { name: '出勤率', max: 100 },
-        { name: '课堂参与度', max: 100 },
-        { name: '作业完成率', max: 100 },
-        { name: '纪律表现', max: 100 },
-        { name: '积分获取', max: 100 }
-      ],
-      axisName: { color: '#1565c0', fontSize: 12 },
+    tooltip: { trigger: 'item' },
+    radar: {
+      radius: '72%', center: ['50%', '52%'],
+      indicator: items.map(c => ({ name: c.name, max: 100 })),
+      axisName: { color: '#1565c0', fontSize: 11 },
       splitLine: { lineStyle: { color: 'rgba(21,101,192,0.3)' } },
       splitArea: { areaStyle: { color: ['rgba(21,101,192,0.05)', 'rgba(21,101,192,0.1)'] } }
     },
-    series: [{ type: 'radar', data: [{ value: [classActivity.value['出勤率'] || 0, classActivity.value['课堂参与度'] || 0, classActivity.value['作业完成率'] || 0, classActivity.value['纪律表现'] || 0, classActivity.value['积分获取'] || 0], areaStyle: { color: 'rgba(21,101,192,0.3)' }, lineStyle: { color: '#1565c0', width: 2 } }] }]
+    series: [{
+      type: 'radar',
+      data: [{
+        value: items.map(c => c.value),
+        name: '近 30 天活跃率(%)',
+        areaStyle: { color: 'rgba(21,101,192,0.3)' },
+        lineStyle: { color: '#1565c0', width: 2 },
+      }]
+    }]
   })
 }
 
@@ -271,7 +298,7 @@ const initGaugeChart = () => {
       axisLabel: { show: true, distance: 15, color: '#8985cf', fontSize: 11, formatter: '{value}' },
       detail: { show: true, color: '#8985cf', fontSize: 28, fontWeight: 'bold', offsetCenter: [0, '75%'], formatter: '{value}%' },
       title: { show: true, offsetCenter: [0, '40%'], color: '#8985cf', fontSize: 14 },
-      data: [{ value: behaviorCompliance.value || 0, name: '学生行为合规率' }]
+      data: [{ value: behaviorCompliance.value || 0, name: reviewedCount.value ? 'AI 内容审核通过率' : '暂无审核记录' }]
     }]
   })
 }
@@ -280,23 +307,18 @@ const initHeatmapAllChart = () => {
   if (!heatmapAllChartRef.value) return
   const chart = echarts.init(heatmapAllChartRef.value)
   chartsInstance.push(chart)
-  const hours = ['6时', '8时', '10时', '12时', '14时', '16时', '18时', '20时', '22时']
-  const days = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
-  const data = [
-    [0,0,15], [1,0,68], [2,0,85], [3,0,45], [4,0,78], [5,0,92], [6,0,88], [7,0,65], [8,0,35],
-    [0,1,18], [1,1,72], [2,1,88], [3,1,48], [4,1,82], [5,1,95], [6,1,90], [7,1,68], [8,1,38],
-    [0,2,12], [1,2,65], [2,2,82], [3,2,42], [4,2,76], [5,2,90], [6,2,85], [7,2,62], [8,2,32],
-    [0,3,20], [1,3,75], [2,3,90], [3,3,50], [4,3,85], [5,3,98], [6,3,92], [7,3,70], [8,3,40],
-    [0,4,16], [1,4,70], [2,4,86], [3,4,46], [4,4,80], [5,4,94], [6,4,89], [7,4,66], [8,4,36],
-    [0,5,8], [1,5,25], [2,5,35], [3,5,55], [4,5,70], [5,5,75], [6,5,80], [7,5,58], [8,5,42],
-    [0,6,5], [1,6,20], [2,6,30], [3,6,50], [4,6,68], [5,6,72], [6,6,78], [7,6,55], [8,6,38]
-  ]
+  const hours = activeHours.value.hours.length ? activeHours.value.hours
+    : ['6时', '8时', '10时', '12时', '14时', '16时', '18时', '20时', '22时']
+  const days = activeHours.value.days.length ? activeHours.value.days
+    : ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+  const data = activeHours.value.data
+  const maxVal = Math.max(1, ...data.map((d: number[]) => d[2] || 0))
   chart.setOption({
-    tooltip: { trigger: 'item' },
+    tooltip: { trigger: 'item', formatter: (p: any) => `${days[p.value[1]]} ${hours[p.value[0]]}：${p.value[2]} 条` },
     grid: { left: 50, right: 60, top: 20, bottom: 30 },
     xAxis: { type: 'category', data: hours, axisLine: { lineStyle: { color: '#0277bd' } }, axisLabel: { color: '#0277bd', fontSize: 11 } },
     yAxis: { type: 'category', data: days, axisLine: { lineStyle: { color: '#0277bd' } }, axisLabel: { color: '#0277bd', fontSize: 11 } },
-    visualMap: { min: 0, max: 100, calculable: true, orient: 'vertical', right: 10, top: 'center', height: '70%', inRange: { color: ['#e3f2fd', '#64b5f6', '#1565c0'] }, textStyle: { color: '#0277bd', fontSize: 11 } },
+    visualMap: { min: 0, max: maxVal, calculable: true, orient: 'vertical', right: 10, top: 'center', height: '70%', inRange: { color: ['#e3f2fd', '#64b5f6', '#1565c0'] }, textStyle: { color: '#0277bd', fontSize: 11 } },
     series: [{ type: 'heatmap', data: data as any, itemStyle: { borderRadius: 4, borderColor: '#fff' }, label: { show: true, color: '#fff', fontSize: 10 } }]
   })
 }
@@ -305,9 +327,10 @@ const resizeCharts = () => chartsInstance.forEach(chart => chart.resize())
 
 onMounted(async () => {
   try {
-    const [dashRes, trendRes] = await Promise.all([
+    const [dashRes, trendRes, pointsRes] = await Promise.all([
       adminApi.getDashboard(),
-      adminApi.getPointTrend()
+      adminApi.getPointTrend(),
+      adminApi.getPointOverview().catch(() => null),
     ])
     if (dashRes) {
       totalScore.value = parseInt(String(dashRes.totalScore)) || 0
@@ -323,9 +346,10 @@ onMounted(async () => {
       if (typeof dashRes.behaviorCompliance === 'number') {
         behaviorCompliance.value = dashRes.behaviorCompliance
       }
-      if (dashRes.classActivity) {
-        classActivity.value = dashRes.classActivity
-      }
+      reviewedCount.value = Number(dashRes.reviewedCount || 0)
+      if (Array.isArray(dashRes.classActivity)) classActivity.value = dashRes.classActivity
+      if (dashRes.recordSeries?.days) recordSeries.value = dashRes.recordSeries
+      if (dashRes.activeHours?.hours) activeHours.value = dashRes.activeHours
     }
     if (trendRes) {
       if (Array.isArray(trendRes.trend)) {
@@ -341,6 +365,8 @@ onMounted(async () => {
         }))
       }
     }
+    // 经验概览并入本页：只取规则清单，随机图表不再使用
+    if (Array.isArray(pointsRes?.rules)) rules.value = pointsRes.rules
   } catch (e) {
     console.error('获取看板数据失败:', e)
   } finally {
@@ -457,4 +483,17 @@ onUnmounted(() => {
   border-bottom: 1px solid rgba(255,255,255,0.2);
 }
 .wavyline { height: 40px; object-fit: contain; }
+
+/* 经验规则（原「经验概览」并入） */
+.rule-card .card-title { font-size: 18px; color: #7b6a3f; }
+.rule-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.rule-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 14px; background: #f7f5f2; border-radius: 12px;
+}
+.rule-name { font-size: 13px; color: #444; }
+.rule-pts { font-size: 12.5px; font-weight: 700; }
+.rule-pts.is-add { color: #4f7a52; }
+.rule-pts.is-cut { color: #b3402f; }
+.rule-empty { margin: 0; font-size: 12.5px; color: #888; }
 </style>

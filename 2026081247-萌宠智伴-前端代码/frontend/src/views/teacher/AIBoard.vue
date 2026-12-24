@@ -134,6 +134,41 @@
       </el-table>
     </el-card>
 
+    <!-- 教师研判笔记：由原「群体趋势预测」页保留，只存教师手写的观察与做法 -->
+    <el-card shadow="hover" class="table-card">
+      <template #header>
+        <div class="card-header">
+          <el-icon><EditPen /></el-icon>
+          <span>教师研判笔记</span>
+          <span class="card-header-tip">记录观察到的问题与下一步做法，不是算法预测</span>
+          <span class="card-header-right">共 {{ notes.length }} 条</span>
+        </div>
+      </template>
+
+      <div class="note-input">
+        <el-input
+          v-model="noteDraft"
+          type="textarea"
+          :rows="2"
+          maxlength="200"
+          show-word-limit
+          placeholder="例如：一年级1班有 6 人卡在「光合作用」这一课，下次课先用实验演示再分组讨论。"
+        />
+        <el-button type="primary" :loading="noteSaving" class="note-btn" @click="saveNote">记录</el-button>
+      </div>
+
+      <el-empty v-if="!notes.length" description="还没有研判笔记" :image-size="70" />
+      <ul v-else class="note-list">
+        <li v-for="n in notes" :key="n.id">
+          <div class="note-head">
+            <b>{{ n.scene }}</b>
+            <span>{{ n.createdAt }}</span>
+          </div>
+          <p>{{ n.content }}</p>
+        </li>
+      </ul>
+    </el-card>
+
     <!-- 编程提交明细 -->
     <el-dialog v-model="detailVisible" :title="detailTitle" width="820px" top="6vh">
       <div v-loading="detailLoading" class="code-detail">
@@ -156,7 +191,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { teacherApi } from '../../api/teacher'
-import { Refresh, DataAnalysis, Monitor } from '@element-plus/icons-vue'
+import { Refresh, DataAnalysis, Monitor, EditPen } from '@element-plus/icons-vue'
 
 interface ClassOption {
   id: number
@@ -246,6 +281,35 @@ const detailVisible = ref(false)
 const detailLoading = ref(false)
 const detailTitle = ref('')
 const detailRecords = ref<ProgrammingRecord[]>([])
+
+// 教师研判笔记：沿用 predictions 表，只存教师手写内容
+const notes = ref<any[]>([])
+const noteDraft = ref('')
+const noteSaving = ref(false)
+
+const loadNotes = async () => {
+  try {
+    const res: any = await teacherApi.getPredictions()
+    notes.value = Array.isArray(res) ? res : []
+  } catch {
+    notes.value = []
+  }
+}
+
+const saveNote = async () => {
+  const content = noteDraft.value.trim()
+  if (!content) return
+  noteSaving.value = true
+  try {
+    await teacherApi.createPrediction({ content, classId: classId.value || undefined })
+    noteDraft.value = ''
+    await loadNotes()
+  } catch {
+    // 错误已由拦截器提示
+  } finally {
+    noteSaving.value = false
+  }
+}
 
 // 避免快速切换筛选时旧请求覆盖新结果
 let requestSeq = 0
@@ -446,7 +510,7 @@ const openProgramming = async (row: ProgrammingRow) => {
 
 const reload = async () => {
   const seq = ++requestSeq
-  await Promise.all([loadOverview(seq), loadStudents(seq), loadProgramming(seq)])
+  await Promise.all([loadOverview(seq), loadStudents(seq), loadProgramming(seq), loadNotes()])
 }
 
 watch(
@@ -585,6 +649,50 @@ watch(
 .code-detail {
   max-height: 62vh;
   overflow-y: auto;
+}
+
+.note-input {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.note-btn { flex-shrink: 0; }
+
+.note-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.note-list li {
+  padding: 10px 0;
+  border-bottom: 1px solid #f2eff9;
+}
+
+.note-list li:last-child { border-bottom: none; }
+
+.note-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.note-head b { color: #3f3a6b; font-weight: 600; }
+.note-head span { font-size: 12px; color: #9a96b4; }
+
+.note-list p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: #5b5678;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .code-item {

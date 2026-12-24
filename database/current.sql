@@ -308,38 +308,6 @@ INSERT INTO `pets` VALUES (1,'dog','/images/pets/dog1.jpg','活泼又忠诚的�
 UNLOCK TABLES;
 
 --
--- Table structure for table `point_goods`
---
-
-DROP TABLE IF EXISTS `point_goods`;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
-/*!50503 SET character_set_client = utf8mb4 */;
-CREATE TABLE `point_goods` (
-  `id` bigint NOT NULL AUTO_INCREMENT COMMENT '主键',
-  `name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL COMMENT '商品名称',
-  `description` text CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci COMMENT '商品描述',
-  `image_url` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL COMMENT '商品图片URL',
-  `points_price` int NOT NULL COMMENT '所需积分',
-  `stock` int DEFAULT '0' COMMENT '库存数量',
-  `category` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL COMMENT '商品分类',
-  `is_active` tinyint DEFAULT '1' COMMENT '是否上架',
-  `created_at` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-  `updated_at` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
-  PRIMARY KEY (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=15 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='积分商品表';
-/*!40101 SET character_set_client = @saved_cs_client */;
-
---
--- Dumping data for table `point_goods`
---
-
-LOCK TABLES `point_goods` WRITE;
-/*!40000 ALTER TABLE `point_goods` DISABLE KEYS */;
-INSERT INTO `point_goods` VALUES (1,'Pie','酥脆香甜的派，是学生党最爱的下午茶','/images/foodimage/pie.jpg',50,100,'零食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(2,'Hotpot','热气腾腾的火锅，和朋友分享超快乐','/images/foodimage/hotpot.jpg',80,50,'正餐',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(3,'Dumpling','皮薄馅大的饺子，暖胃又暖心','/images/foodimage/dumpling.jpg',40,120,'正餐',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(4,'Eggtart','奶香浓郁的蛋挞，一口下去超治愈','/images/foodimage/eggtart.jpg',60,80,'零食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(5,'Cookie','酥脆可口的曲奇，课间解馋必备','/images/foodimage/cookie.jpg',70,90,'零食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(6,'Jerky','嚼劲十足的肉干，追剧必备零食','/images/foodimage/jerky.jpg',45,70,'零食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(7,'Can','清爽解腻的罐装饮料，冰镇更好喝','/images/foodimage/can.jpg',35,150,'饮品',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(8,'Vagetables','新鲜健康的蔬菜沙拉，低卡又营养','/images/foodimage/vagetables.jpg',90,60,'轻食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(9,'Chicken','鲜嫩多汁的烤鸡，香到流口水','/images/foodimage/chicken.jpg',30,110,'正餐',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(10,'Bread','松软香甜的面包，早餐的绝佳选择','/images/foodimage/bread.jpg',75,85,'主食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(11,'Shaomai','皮薄馅多的烧麦，早餐来一个超满足','/images/foodimage/shaomai.jpg',25,130,'主食',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(12,'Beef','肉质鲜嫩的牛肉，补充能量的首选','/images/foodimage/beef.jpg',35,75,'正餐',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(13,'Fish','鲜嫩无刺的鱼肉，营养又美味','/images/foodimage/fish.jpg',85,55,'正餐',1,'2026-04-28 20:26:18','2026-04-28 20:26:18'),(14,'Dogfood','专为小宠物准备的粮，营养均衡又美味','/images/foodimage/dogfood.jpg',100,40,'宠物',1,'2026-04-28 20:26:18','2026-04-28 20:26:18');
-/*!40000 ALTER TABLE `point_goods` ENABLE KEYS */;
-UNLOCK TABLES;
-
---
 -- Table structure for table `point_records`
 --
 

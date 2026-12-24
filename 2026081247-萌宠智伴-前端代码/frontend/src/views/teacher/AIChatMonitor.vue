@@ -66,7 +66,7 @@
                 {{ item.flagText || '常规' }}
               </el-tag>
             </div>
-            <div class="chat-item-content">{{ item.content || '（无内容）' }}</div>
+            <div class="chat-item-summary">{{ item.summary || '（无摘要）' }}</div>
             <div class="chat-item-bottom">
               <span class="chat-meta">{{ item.className || '未分班' }} · {{ item.createdAt || '—' }}</span>
               <el-tag size="small" :type="item.handled ? 'success' : 'danger'">
@@ -82,7 +82,7 @@
         <template #header>
           <div class="card-header">
             <el-icon><Document /></el-icon>
-            <span>对话详情</span>
+            <span>对话概要</span>
           </div>
         </template>
 
@@ -101,28 +101,63 @@
               </el-tag>
             </div>
 
-            <div class="bubble-list">
-              <div
-                v-for="msg in detail.context"
-                :key="msg.id"
-                class="bubble-row"
-                :class="msg.role === 'user' ? 'right' : 'left'"
-              >
-                <div class="bubble" :class="msg.role === 'user' ? 'bubble-user' : 'bubble-ai'">
-                  <div class="bubble-role">{{ msg.role === 'user' ? '学生' : 'AI 伙伴' }}</div>
-                  <div class="bubble-text">{{ msg.content }}</div>
-                  <div class="bubble-time">{{ msg.time || '' }}</div>
+            <div class="summary-grid">
+              <div class="summary-card-block">
+                <div class="block-icon"><el-icon><ChatLineRound /></el-icon></div>
+                <div class="block-label">交流概要</div>
+                <div class="block-text">{{ detail.summary || '该对话为常规交流，未触发风险预警。' }}</div>
+              </div>
+
+              <div class="summary-card-block">
+                <div class="block-icon"><el-icon><Sunny /></el-icon></div>
+                <div class="block-label">情绪状态</div>
+                <div class="block-text">
+                  <el-tag :type="emotionTagType(detail.emotionalState)" effect="light">
+                    {{ detail.emotionalState || '平稳' }}
+                  </el-tag>
                 </div>
               </div>
-              <div v-if="!detail.context.length" class="bubble-empty">该对话没有可展示的上下文</div>
+
+              <div class="summary-card-block">
+                <div class="block-icon"><el-icon><Warning /></el-icon></div>
+                <div class="block-label">风险等级</div>
+                <div class="block-text">
+                  <el-tag :type="riskTagType(detail.riskLevel)" effect="dark">
+                    {{ detail.riskLevel || '低' }}
+                  </el-tag>
+                </div>
+              </div>
+
+              <div class="summary-card-block">
+                <div class="block-icon"><el-icon><Document /></el-icon></div>
+                <div class="block-label">消息轮次</div>
+                <div class="block-text">{{ detail.messageCount || 0 }} 轮</div>
+              </div>
+
+              <div class="summary-card-block span-all">
+                <div class="block-icon"><el-icon><Lightning /></el-icon></div>
+                <div class="block-label">建议措施</div>
+                <div class="block-text">{{ detail.recommendation || '暂无需特别跟进。' }}</div>
+              </div>
             </div>
+
+            <el-alert
+              class="privacy-notice"
+              type="info"
+              :closable="false"
+              show-icon
+            >
+              <template #title>
+                为保护学生隐私，本页仅展示 AI 生成的对话概要，不显示原始聊天内容。
+              </template>
+            </el-alert>
 
             <div class="detail-actions">
               <el-button type="primary" @click="openFocusDialog">转入关注名单</el-button>
               <el-button @click="handleIgnore">忽略本次</el-button>
             </div>
           </template>
-          <el-empty v-else description="对话详情加载失败，请重新选择" :image-size="90" />
+          <el-empty v-else description="对话概要加载失败，请重新选择" :image-size="90" />
         </div>
       </el-card>
     </div>
@@ -160,7 +195,7 @@
 import { ref, watch } from 'vue'
 import { teacherApi } from '../../api/teacher'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Refresh, ChatLineRound, Document } from '@element-plus/icons-vue'
+import { Refresh, ChatLineRound, Document, Warning, Lightning, Sunny } from '@element-plus/icons-vue'
 
 interface ChatLogRow {
   id: number
@@ -171,16 +206,11 @@ interface ChatLogRow {
   flagType: string
   flagText: string
   handled: boolean
-  content: string
-  reply: string
+  summary: string
+  emotionalState: string
+  riskLevel: string
+  messageCount: number
   createdAt: string
-}
-
-interface ChatContextItem {
-  id: number
-  role: string
-  content: string
-  time: string
 }
 
 interface ChatDetail {
@@ -192,7 +222,11 @@ interface ChatDetail {
   flagText: string
   handled: boolean
   createdAt: string
-  context: ChatContextItem[]
+  summary: string
+  emotionalState: string
+  riskLevel: string
+  recommendation: string
+  messageCount: number
 }
 
 const flag = ref<string>('all')
@@ -225,8 +259,10 @@ const normalizeLog = (raw: any): ChatLogRow => ({
   flagType: raw?.flagType || 'none',
   flagText: raw?.flagText || '常规',
   handled: !!raw?.handled,
-  content: raw?.content || '',
-  reply: raw?.reply || '',
+  summary: raw?.summary || '',
+  emotionalState: raw?.emotionalState || '平稳',
+  riskLevel: raw?.riskLevel || '低',
+  messageCount: toNumber(raw?.messageCount),
   createdAt: raw?.createdAt || '',
 })
 
@@ -241,15 +277,23 @@ const normalizeDetail = (raw: any): ChatDetail | null => {
     flagText: raw.flagText || '常规',
     handled: !!raw.handled,
     createdAt: raw.createdAt || '',
-    context: Array.isArray(raw.context)
-      ? raw.context.map((m: any): ChatContextItem => ({
-          id: toNumber(m?.id),
-          role: m?.role === 'assistant' ? 'assistant' : 'user',
-          content: m?.content || '',
-          time: m?.time || '',
-        }))
-      : [],
+    summary: raw.summary || '',
+    emotionalState: raw.emotionalState || '平稳',
+    riskLevel: raw.riskLevel || '低',
+    recommendation: raw.recommendation || '',
+    messageCount: toNumber(raw.messageCount),
   }
+}
+
+const emotionTagType = (state: string) => {
+  if (!state || state === '平稳') return 'success'
+  return 'warning'
+}
+
+const riskTagType = (level: string) => {
+  if (level === '高') return 'danger'
+  if (level === '中') return 'warning'
+  return 'success'
 }
 
 const loadLogs = async () => {
@@ -448,7 +492,7 @@ watch(
   color: #333;
 }
 
-.chat-item-content {
+.chat-item-summary {
   margin: 8px 0;
   font-size: 13px;
   line-height: 1.5;
@@ -495,66 +539,45 @@ watch(
   color: #606266;
 }
 
-.bubble-list {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  max-height: 420px;
-  overflow-y: auto;
-  padding: 16px 4px;
+/* 总结卡片网格 */
+.summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 14px;
+  padding: 16px 0;
 }
 
-.bubble-row {
-  display: flex;
+.summary-card-block {
+  border: 1px solid #edebf7;
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: #fafaff;
 }
 
-.bubble-row.right {
-  justify-content: flex-end;
+.summary-card-block.span-all {
+  grid-column: 1 / -1;
 }
 
-.bubble-row.left {
-  justify-content: flex-start;
+.block-icon {
+  font-size: 18px;
+  color: #8985cf;
+  margin-bottom: 6px;
 }
 
-.bubble {
-  max-width: 72%;
-  padding: 10px 14px;
-  border-radius: 12px;
+.block-label {
+  font-size: 12px;
+  color: #909399;
+  margin-bottom: 6px;
+}
+
+.block-text {
   font-size: 14px;
   line-height: 1.6;
-  word-break: break-word;
-}
-
-.bubble-user {
-  background: #8985cf;
-  color: #fff;
-  border-top-right-radius: 2px;
-}
-
-.bubble-ai {
-  background: #f0f0ff;
   color: #333;
-  border-top-left-radius: 2px;
 }
 
-.bubble-role {
-  font-size: 11px;
-  opacity: 0.85;
-  margin-bottom: 4px;
-}
-
-.bubble-time {
-  margin-top: 6px;
-  font-size: 11px;
-  opacity: 0.75;
-  text-align: right;
-}
-
-.bubble-empty {
-  padding: 24px 0;
-  text-align: center;
-  font-size: 13px;
-  color: #909399;
+.privacy-notice {
+  margin-top: 8px;
 }
 
 .detail-actions {
@@ -581,6 +604,10 @@ watch(
 @media (max-width: 768px) {
   .filter-tip {
     margin-left: 0;
+  }
+
+  .summary-grid {
+    grid-template-columns: 1fr;
   }
 }
 </style>

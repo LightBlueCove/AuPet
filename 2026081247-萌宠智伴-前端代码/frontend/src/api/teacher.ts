@@ -7,10 +7,9 @@ export const teacherApi = {
   getLearningSupport: () => api.get('/teacher/learning-support', { _silent: true } as any),
   setLearningSupport: (id: number, data: { action: string; note: string }) => api.post(`/teacher/learning-support/${id}`, data),
   getDashboard: () => silentGet('/teacher/dashboard'),
-  getRoleNetwork: () => silentGet('/teacher/role-network'),
+  getRoleNetwork: (classId?: number) => silentGet('/teacher/role-network' + (classId ? `?classId=${classId}` : '')),
   getPredictions: () => silentGet('/teacher/predictions'),
-  createPrediction: (data: any) => api.post('/teacher/predictions', data),
-  getPredictionDetail: (id: number) => silentGet(`/teacher/predictions/${id}`),
+  createPrediction: (data: { content: string; classId?: number; scene?: string }) => api.post('/teacher/predictions', data),
   getPoints: () => silentGet('/teacher/points'),
   getPointRecords: (studentId?: number) => silentGet('/teacher/points/records', { params: { studentId } }),
   awardPoints: (data: any) => api.post('/teacher/points/award', data),
@@ -24,8 +23,10 @@ export const teacherApi = {
   getInterventions: () => silentGet('/teacher/interventions'),
   getAbnormalDetail: (id: number) => silentGet(`/teacher/interventions/${id}`),
   createIntervention: (data: any) => api.post('/teacher/interventions', data),
-  getGroupRoles: () => silentGet('/teacher/group-roles'),
+  getGroupRoles: (classId?: number) => silentGet('/teacher/group-roles' + (classId ? `?classId=${classId}` : '')),
   evaluateStudent: (data: any) => api.post('/teacher/evaluations', data),
+  moveStudentGroup: (studentId: number, groupId: number | null) =>
+    api.post('/teacher/groups/move', { studentId, groupId: groupId || 0 }),
   getForumPosts: () => silentGet('/teacher/forum'),
   createForumPost: (data: any) => api.post('/teacher/forum', data),
   getMyPosts: () => silentGet('/teacher/forum/mine'),
@@ -61,15 +62,4 @@ export const teacherApi = {
     api.post(`/teacher/ai/courses/${courseId}/materials`, data),
   removeAICourseMaterial: (courseId: number, materialId: number) =>
     api.delete(`/teacher/ai/courses/${courseId}/materials/${materialId}`),
-
-  // ===== AI 研习配套：照片绘本素材 =====
-  getAIBookAssets: (params?: any) => silentGet('/teacher/ai/book-assets', { params }),
-  uploadAIBookPhotos: (courseId: number, files: File[], dir?: string) => {
-    const fd = new FormData()
-    files.forEach(f => fd.append('files', f))
-    if (dir) fd.append('dir', dir)
-    return api.post(`/teacher/ai/book-assets/${courseId}`, fd)
-  },
-  deleteAIBookPhoto: (courseId: number, file: string) =>
-    api.delete(`/teacher/ai/book-assets/${courseId}`, { params: { file } }),
 }

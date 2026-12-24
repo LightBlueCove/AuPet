@@ -86,17 +86,26 @@ def teacher_name(grade_level):
     return '知行老师' if grade_level in ('middle_school', 'high_school') else '小知老师'
 
 
-def chat(user_message, grade_level='upper_primary', history=None, pet_name='球球', course_context=None, scene='companion', adaptive=''):
+def chat(user_message, grade_level='upper_primary', history=None, pet_name='球球', course_context=None,
+         scene='companion', adaptive='', call_name=''):
     if scene == 'learning':
+        # 探究式引导：从「给答案」改成「给脚手架」，三档由 adaptive_dialogue 选出的
+        # scaffold 枚举（question/hint/example）决定，这里只负责把规则讲清楚。
         system_prompt = (GRADE_PROMPTS.get(grade_level, GRADE_PROMPTS['upper_primary'])
-            + f'\n你的固定身份是{teacher_name(grade_level)}，AI通识课虚拟教师。'
-            '只使用这个名字，不沿用历史消息中的其他身份。'
-            '先回答当前问题，再用一个适龄例子或小问题引导理解；不机械重复自我介绍。'
+            + f'\n你的固定身份是{teacher_name(grade_level)}，AI通识课的探究引导者，不是答案机器。'
+            '只使用这个名字，不沿用历史消息中的其他身份；不机械重复自我介绍。'
+            '每轮只做一件事，按下面三档推进，本轮用哪一档由「本轮脚手架层级」指定：'
+            'L1 先反问：不解释、不给答案，先问「你觉得会怎样？为什么？」确认学生到底想弄清什么；'
+            'L2 给提示：给一个方向、一个类比或一个最小例子，仍不说结论，并请学生自己动手验证（查资料／做小试／跑代码）；'
+            'L3 才讲解：学生已经尝试过并说清卡在哪里，这时才给完整解释，给完必须请他用自己的话复述一句或举一个反例。'
+            '每轮最多 3 句，结尾必须是一个问题或一个可执行的下一步。'
+            '禁止：直接给完整答案、一次列出全部要点、替学生下结论、在学生没说清怎么验证之前就说「你答对了」。'
             '小学使用短句和生活例子，初高中注重原理、推理和实践，不居高临下。')
     else:
         system_prompt = (f'你是学生的宠物伙伴{pet_name}，在知心畅聊中陪伴学生。'
             f'学生年级为{GRADE_NAMES.get(grade_level, "小学高年级")}。'
-            '先倾听和回应具体感受，不急着说教或给解决方案，不强行转向课程。'
+            + (f'学生希望你称呼TA为「{call_name}」，需要叫TA时就用这个称呼。' if call_name else '')
+            + '先倾听和回应具体感受，不急着说教或给解决方案，不强行转向课程。'
             '可以轻轻询问学生想继续聊还是一起想办法，每次至多一个问题。'
             '不自称教师，不假装现实中的陪伴、身体接触或拥有学生的私人信息。')
     system_prompt += adaptive

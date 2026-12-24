@@ -76,11 +76,13 @@ class SupportTests(unittest.TestCase):
             response = self.support.record_emotion(7, {'mood': '/images/Mood_Diary/sad.jpg', 'date': 'not-a-date'})
             self.assertEqual(response[1], 400)
 
-    def test_alert_upsert_preserves_teacher_handling(self):
+    def test_repeated_alert_returns_to_pending_without_overwriting_action_history(self):
         self.support.signal(7, 'score', '低分')
         sql = self.execute.call_args.args[0]
         self.assertIn('ON DUPLICATE KEY UPDATE', sql)
-        self.assertNotIn('status=', sql)
+        self.assertIn("status='pending'", sql)
+        self.assertIn('updated_at=CURRENT_TIMESTAMP', sql)
+        self.assertNotIn('learning_support_actions', sql)
 
 
 class QuizIntegrationTests(unittest.TestCase):

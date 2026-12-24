@@ -32,7 +32,7 @@
                 <el-tag size="small" type="warning">{{ row.flagText || '其他' }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column prop="content" label="对话内容" min-width="240" show-overflow-tooltip />
+            <el-table-column prop="summary" label="对话概要" min-width="240" show-overflow-tooltip />
             <el-table-column prop="createdAt" label="时间" width="150" />
             <el-table-column label="审核状态" width="200">
               <template #default="{ row }">
@@ -207,7 +207,7 @@ interface ReviewChat {
   studentId: number
   studentName: string
   className: string
-  content: string
+  summary: string
   flagType: string
   flagText: string
   handled: boolean
@@ -286,7 +286,7 @@ const normalizeChat = (raw: any): ReviewChat => ({
   studentId: toNumber(raw?.studentId),
   studentName: raw?.studentName || '—',
   className: raw?.className || '未分班',
-  content: raw?.content || '',
+  summary: raw?.summary || '',
   flagType: raw?.flagType || '',
   flagText: raw?.flagText || '其他',
   handled: Boolean(raw?.handled),

@@ -201,46 +201,49 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-/* ===== 主题变量：小学端暖橙，高中端改紫 ===== */
+/* ===== 主题变量：与登录页一致的奶油底 / 陶土玫瑰 ===== */
 .chat-page {
   height: 100%;
   display: flex;
   flex-direction: column;
-  --brand: #f48d45;
-  --brand-2: #ffb74d;
-  --brand-3: #ffc266;
-  --brand-deep: #e07b2f;
-  --paper: #fffdf7;
-  --paper-2: #fff8dc;
-  --ink: #3c3229;
-  --ink-soft: #9a8878;
-  --line: rgba(244, 141, 69, 0.16);
-  --line-2: rgba(244, 141, 69, 0.28);
-  --tint: rgba(255, 183, 77, 0.16);
-  --glow: rgba(224, 123, 47, 0.3);
-  --dot: rgba(224, 123, 47, 0.1);
+  --brand: #b86f5c;
+  --brand-2: #c98a73;
+  --brand-3: #d9a18b;
+  --brand-deep: #98523f;
+  --paper: rgba(255, 252, 246, 0.72);
+  --paper-2: #f6efe4;
+  --ink: #1c2a22;
+  --ink-soft: rgba(28, 42, 34, 0.56);
+  --line: rgba(184, 111, 92, 0.18);
+  --line-2: rgba(184, 111, 92, 0.3);
+  --tint: rgba(184, 111, 92, 0.12);
+  --glow: rgba(152, 82, 63, 0.26);
+  --dot: rgba(184, 111, 92, 0.1);
 }
 .chat-page.senior {
-  --brand: #8985cf;
-  --brand-2: #acb6f3;
-  --brand-3: #c3c8f7;
-  --brand-deep: #6f6ab8;
-  --paper: #fdfcff;
-  --paper-2: #f1eff8;
-  --ink: #4a3f5c;
-  --ink-soft: #9b93b0;
-  --line: rgba(137, 133, 207, 0.16);
-  --line-2: rgba(137, 133, 207, 0.3);
-  --tint: rgba(137, 133, 207, 0.12);
-  --glow: rgba(111, 106, 184, 0.28);
-  --dot: rgba(137, 133, 207, 0.16);
+  --brand: #b86f5c;
+  --brand-2: #c98a73;
+  --brand-3: #d9a18b;
+  --brand-deep: #98523f;
+  --paper: rgba(255, 252, 246, 0.72);
+  --paper-2: #f6efe4;
+  --ink: #1c2a22;
+  --ink-soft: rgba(28, 42, 34, 0.56);
+  --line: rgba(184, 111, 92, 0.18);
+  --line-2: rgba(184, 111, 92, 0.3);
+  --tint: rgba(184, 111, 92, 0.12);
+  --glow: rgba(152, 82, 63, 0.26);
+  --dot: rgba(184, 111, 92, 0.1);
 }
 
 .chat-container {
   background: var(--paper);
-  border-radius: 18px;
+  border: 1px solid var(--stu-card-line);
+  border-radius: 20px;
   overflow: hidden;
-  box-shadow: 0 10px 34px rgba(120, 70, 20, 0.13);
+  backdrop-filter: blur(24px) saturate(150%);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+  box-shadow: var(--stu-shadow), inset 0 1px 0 var(--stu-card-highlight);
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -439,14 +442,14 @@ onMounted(async () => {
   border-radius: 999px;
   border: 1.5px solid var(--line-2);
   background: #fff;
-  color: #8a6a4a;
+  color: #7a5c4e;
   font-size: 13px;
   font-family: inherit;
   cursor: pointer;
   animation: chipIn 0.42s ease both;
   transition: background 0.2s, color 0.2s, transform 0.2s, box-shadow 0.2s, border-color 0.2s;
 }
-.chat-page.senior .quick-btn { color: #7c75a8; }
+.chat-page.senior .quick-btn { color: #7a5c4e; }
 .quick-btn:hover {
   background: linear-gradient(135deg, var(--brand-2), var(--brand));
   color: #fff;
@@ -469,8 +472,8 @@ onMounted(async () => {
   box-shadow: inset 0 2px 6px rgba(120, 70, 20, 0.05);
   transition: border-color 0.22s, box-shadow 0.22s;
 }
-.composer input::placeholder { color: #c8b7a4; }
-.chat-page.senior .composer input::placeholder { color: #b6afc9; }
+.composer input::placeholder { color: rgba(28, 42, 34, 0.4); }
+.chat-page.senior .composer input::placeholder { color: rgba(28, 42, 34, 0.4); }
 .composer input:focus { border-color: var(--brand-2); box-shadow: 0 0 0 4px var(--tint); }
 .send-btn {
   width: 50px;
