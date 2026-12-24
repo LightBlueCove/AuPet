@@ -29,20 +29,21 @@ NEW_COURSES = {
 
     # ===== 小学高年级（4-6年级）=====
     'upper_primary': [
+        ('AI发展历程', [
+            ('人工智能的梦想从哪里开始', '从古代自动机械和科幻故事认识人类对智能机器的想象', 'easy'),
+            ('图灵与会思考的机器', '认识图灵和图灵测试，讨论机器能不能思考', 'easy'),
+            ('人工智能正式诞生', '了解1956年达特茅斯会议以及“人工智能”名称的由来', 'easy'),
+            ('早期AI：让机器学会推理', '认识符号推理、解题程序和早期聊天机器人', 'easy'),
+            ('专家系统的兴起', '了解计算机如何利用知识和规则帮助医生、工程师解决问题', 'easy'),
+            ('人工智能为什么经历寒冬', '认识早期AI遇到的困难，理解技术发展并非一帆风顺', 'medium'),
+            ('机器开始从数据中学习', '了解人工智能如何从编写规则逐渐走向机器学习', 'medium'),
+            ('从深蓝到阿尔法狗', '通过国际象棋和围棋认识AI计算、搜索与学习能力的进步', 'medium'),
+            ('深度学习让AI更聪明', '了解神经网络如何推动图像识别、语音识别等技术发展', 'medium'),
+            ('生成式AI与智能新时代', '认识大语言模型、AI绘画和智能助手，并思考安全、责任与未来', 'medium'),
+        ]),
         ('AI基础', [
             ('机器学习是什么', '了解机器学习的基本概念和用途', 'easy'),
-            ('AI如何学会分类', '从例子中发现特征，学习规律，再进行分类', 'easy'),
-            ('让AI学会区分猫和狗', '通过图片训练，观察AI如何学习和分类', 'medium'),
-            ('设计我的AI学习助手', '围绕校园等主题，设计有明确功能的AI', 'medium'),
             ('人机协作初体验', '借助AI完成学习任务，学习人与AI如何分工', 'medium'),
-        ]),
-        ('编程入门', [
-            ('Scratch编程入门', '用图形化编程理解程序逻辑', 'easy'),
-            ('条件判断', '学习if-else条件语句', 'medium'),
-            ('循环结构', '理解for循环和while循环', 'medium'),
-        ]),
-        ('算法思维', [
-            ('排序算法', '理解冒泡排序等简单算法', 'medium'),
         ]),
         ('伦理安全', [
             ('AI能做什么和不能做什么', '认识AI的能力边界', 'easy'),
@@ -104,6 +105,23 @@ def main():
     try:
         cur = conn.cursor()
 
+        # 小学高年级以 AI 发展历程为主，另保留 3 门原有基础课。
+        cur.execute("UPDATE ai_courses SET status='archived' WHERE grade_level='upper_primary'")
+        retired_titles = (
+            'AI如何学会分类', '让AI学会区分猫和狗', '设计我的AI学习助手',
+            'Scratch编程入门', '条件判断', '循环结构', '排序算法',
+        )
+        placeholders = ','.join(['%s'] * len(retired_titles))
+        cur.execute(
+            f"SELECT id FROM ai_courses WHERE grade_level='upper_primary' AND title IN ({placeholders})",
+            retired_titles,
+        )
+        retired_ids = [row['id'] for row in cur.fetchall()]
+        if retired_ids:
+            id_placeholders = ','.join(['%s'] * len(retired_ids))
+            cur.execute(f'DELETE FROM learning_materials WHERE course_id IN ({id_placeholders})', retired_ids)
+            cur.execute(f'DELETE FROM ai_courses WHERE id IN ({id_placeholders})', retired_ids)
+
         total_added = 0
         total_updated = 0
 
@@ -121,7 +139,7 @@ def main():
                     if row:
                         # 更新分类、描述、难度、排序
                         cur.execute(
-                            'UPDATE ai_courses SET category=%s, description=%s, difficulty=%s, sort_order=%s WHERE id=%s',
+                            "UPDATE ai_courses SET category=%s, description=%s, difficulty=%s, sort_order=%s, status='published' WHERE id=%s",
                             (category, description, difficulty, sort_order, row['id']),
                         )
                         total_updated += 1

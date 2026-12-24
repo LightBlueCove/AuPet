@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useUserStore } from '../../stores/user'
 import { studentApi } from '../../api/student'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -10,7 +10,6 @@ import xiaozhiAvatar from '../../../../../2026081247-萌宠智伴-前端素材/�
 import zhixingAvatar from '../../../../../2026081247-萌宠智伴-前端素材/头像素材/zhixing.png'
 
 const userStore = useUserStore()
-const coursePanelCollapsed = ref(false)
 
 // ===== 年级选择 =====
 const grade = ref('upper_primary')
@@ -47,21 +46,12 @@ const courses = ref<any[]>([])
 const selectedCourse = ref<any>(null)
 const selectedTopic = ref('')
 
-const courseCategories = computed(() => {
-  const cats: Record<string, any[]> = {}
-  courses.value.forEach(c => {
-    const cat = c.category || '其他'
-    if (!cats[cat]) cats[cat] = []
-    cats[cat].push(c)
-  })
-  return cats
-})
-
 const selectCourse = (c: any) => {
   const changed = selectedCourse.value?.id !== c.id
   selectedCourse.value = c
   selectedTopic.value = c.title
   loadSuggestedQuestions(c.id, c.title)
+  loadMyQuestions()
   if (activeTab.value === 'materials') loadMaterials()
   if (activeTab.value === 'quiz') {
     quizStage.value = 'idle'
@@ -108,19 +98,169 @@ const ensureCourseSelected = (): boolean => {
     ElMessage.info(`已为您自动选择课程：${courses.value[0].title}`)
     return true
   }
-  ElMessage.warning('请先在左侧选择一个课程')
+  ElMessage.warning('请先在「当前课程」中选择一门课程')
   return false
 }
 
+// ===== 课程选择弹窗：原左栏课程列表改为居中弹窗，选好后关闭并把课程名放回顶部信息栏 =====
+const coursePickerOpen = ref(false)
+const courseSearch = ref('')
+const courseStatusFilter = ref('all')
+const pickerActiveIdx = ref(0)
+const pickerDialogRef = ref<HTMLElement | null>(null)
+const pickerSearchRef = ref<HTMLInputElement | null>(null)
+const courseSelectorRef = ref<HTMLButtonElement | null>(null)
+
+const courseStatusFilters = [
+  { key: 'all', label: '全部' },
+  { key: 'todo', label: '未开始' },
+  { key: 'learning', label: '学习中' },
+  { key: 'mastered', label: '已掌握' },
+]
+
+// 「学到哪」直接用学习路径路线图里的节点：进度、学习次数、最好成绩都来自已有学习记录
+const courseStatusOf = (c: any): any => {
+  const roadmap = learningPath.value?.roadmap || []
+  return roadmap.find((n: any) => n.title === c?.title)
+      || roadmap.find((n: any) => Number(n.id) === Number(c?.id))
+      || { status: 'todo', progress: 0, studyCount: 0, bestScore: null, lastTime: '', hint: '还没开始，点开就能学。' }
+}
+const courseStatusText = (status: string) =>
+  status === 'mastered' ? '已掌握' : status === 'learning' ? '学习中' : '未开始'
+const shortGradeLabel = (value: string) =>
+  ({ lower_primary: '小学低年级', upper_primary: '小学高年级', middle_school: '初中', high_school: '高中' } as Record<string, string>)[value] || value
+
+const pickerCourses = computed(() => {
+  const kw = courseSearch.value.trim().toLowerCase()
+  return courses.value.filter(c => {
+    if (courseStatusFilter.value !== 'all' && courseStatusOf(c).status !== courseStatusFilter.value) return false
+    if (!kw) return true
+    return [c.title, c.description, c.category]
+      .some((t: any) => String(t || '').toLowerCase().includes(kw))
+  })
+})
+// 按学科（课程分类）分组，分组内保持课程表原有顺序
+const pickerGroups = computed(() => {
+  const groups: { name: string; items: any[] }[] = []
+  pickerCourses.value.forEach(c => {
+    const name = c.category || '其他'
+    let g = groups.find(x => x.name === name)
+    if (!g) { g = { name, items: [] }; groups.push(g) }
+    g.items.push({ ...c, meta: courseStatusOf(c) })
+  })
+  return groups
+})
+const pickerIndexMap = computed<Record<string, number>>(() => {
+  const map: Record<string, number> = {}
+  pickerCourses.value.forEach((c, i) => { map[String(c.id)] = i })
+  return map
+})
+const pickerStats = computed(() => {
+  const statuses = courses.value.map(c => courseStatusOf(c).status)
+  return {
+    total: courses.value.length,
+    learned: statuses.filter(s => s === 'learning' || s === 'mastered').length,
+    mastered: statuses.filter(s => s === 'mastered').length,
+  }
+})
+const pickerFilterCount = (key: string) =>
+  key === 'all' ? courses.value.length : courses.value.filter(c => courseStatusOf(c).status === key).length
+
+const ensurePickerActive = () => {
+  const list = pickerCourses.value
+  if (!list.length) { pickerActiveIdx.value = -1; return }
+  const hit = selectedCourse.value ? list.findIndex(c => c.id === selectedCourse.value.id) : -1
+  pickerActiveIdx.value = hit >= 0 ? hit : 0
+}
+
+const openCoursePicker = () => {
+  coursePickerOpen.value = true
+  ensurePickerActive()
+  nextTick(() => pickerSearchRef.value?.focus())
+}
+
+const closeCoursePicker = () => {
+  // 没有课程时不允许关掉，避免出现「无课」状态
+  if (!selectedCourse.value) return
+  coursePickerOpen.value = false
+  courseSearch.value = ''
+  nextTick(() => courseSelectorRef.value?.focus())
+}
+
+// 未选课时点遮罩 / 按 Esc：弹窗必须拦住
+const requestCloseCoursePicker = () => {
+  if (!selectedCourse.value) {
+    ElMessage.warning('请先选择一门课程，再开始学习')
+    return
+  }
+  closeCoursePicker()
+}
+
+const chooseCourse = (c: any) => {
+  if (!c) return
+  // 走原有选课链路：资料、小测、绘本、对话引导等行为全部照旧
+  selectCourse(c)
+  coursePickerOpen.value = false
+  courseSearch.value = ''
+  nextTick(() => courseSelectorRef.value?.focus())
+}
+
+const movePickerActive = (step: number) => {
+  const list = pickerCourses.value
+  if (!list.length) return
+  const next = pickerActiveIdx.value < 0 ? 0 : Math.min(Math.max(pickerActiveIdx.value + step, 0), list.length - 1)
+  pickerActiveIdx.value = next
+  nextTick(() => {
+    const cards = pickerDialogRef.value?.querySelectorAll<HTMLElement>('.picker-card')
+    cards?.[next]?.scrollIntoView({ block: 'nearest' })
+  })
+}
+
+// ↑↓ 移动高亮、Tab 把焦点圈在弹窗内
+const onPickerKeydown = (e: KeyboardEvent) => {
+  if (e.key === 'ArrowDown') { e.preventDefault(); movePickerActive(1); return }
+  if (e.key === 'ArrowUp') { e.preventDefault(); movePickerActive(-1); return }
+  if (e.key !== 'Tab' || !pickerDialogRef.value) return
+  const items = Array.from(
+    pickerDialogRef.value.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])'))
+  if (!items.length) return
+  const first = items[0]
+  const last = items[items.length - 1]
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
+}
+
+// 搜索框里按 Enter：直接进入当前高亮的那门课
+const onPickerEnter = () => {
+  const list = pickerCourses.value
+  if (!list.length) return
+  chooseCourse(list[Math.max(Math.min(pickerActiveIdx.value, list.length - 1), 0)])
+}
+
+const onPickerEsc = (e: KeyboardEvent) => {
+  if (e.key === 'Escape') { e.preventDefault(); requestCloseCoursePicker() }
+}
+
+watch(pickerCourses, (list) => {
+  if (!list.length) { pickerActiveIdx.value = -1; return }
+  if (pickerActiveIdx.value > list.length - 1) pickerActiveIdx.value = 0
+})
+watch(coursePickerOpen, (open) => {
+  if (open) window.addEventListener('keydown', onPickerEsc)
+  else window.removeEventListener('keydown', onPickerEsc)
+})
+onUnmounted(() => window.removeEventListener('keydown', onPickerEsc))
+
 // ===== 标签页 =====
 const activeTab = ref('chat')
+// 六个功能按「探究环节」重新编排：提问 → 探究 → 检验 → 回顾
 const tabs = [
-  { key: 'chat', label: 'AI对话', icon: 'AI' },
-  { key: 'materials', label: '学习资料', icon: '料' },
-  { key: 'quiz', label: '云笺小试', icon: '试' },
-  { key: 'animation', label: '动画讲解', icon: '动' },
-  { key: 'book', label: '故事绘本', icon: '本' },
-  { key: 'path', label: '学习路径', icon: '路' },
+  { key: 'chat', label: 'AI对话', icon: 'AI', group: '提问' },
+  { key: 'materials', label: '学习资料', icon: '料', group: '探究' },
+  { key: 'animation', label: '动画讲解', icon: '动', group: '探究' },
+  { key: 'book', label: '故事绘本', icon: '本', group: '探究' },
+  { key: 'quiz', label: '云笺小试', icon: '试', group: '检验' },
+  { key: 'path', label: '学习路径', icon: '路', group: '回顾' },
 ]
 
 // ===== 对话功能 =====
@@ -568,8 +708,12 @@ const finishQuiz = async () => {
     quizStage.value = 'finished'
     // 本轮已闯关完成，暂存的进度可以清掉
     clearSavedQuizProgress()
-    if (result.correct > 0) {
-      ElMessage.success(`答对${result.correct}题，获得${result.correct * 3}积分奖励！`)
+    if (result.expGain > 0) {
+      userStore.userPoints = result.petExp
+      userStore.petExp = result.petExp
+      userStore.petMaxExp = result.petMaxExp
+      userStore.petLevel = result.petLevel
+      ElMessage.success(`答对${result.correct}题，宠物经验 +${result.expGain}！`)
     }
   } catch (e) {
     quizResult.value = {
@@ -1149,7 +1293,7 @@ const typeBarWidth = (count: number) => {
   const max = Math.max(...list.map((t: any) => Number(t.count) || 0), 1)
   return Math.round(((Number(count) || 0) / max) * 100) + '%'
 }
-// 从学习路径跳到具体课程：优先按 courseId 精准命中左侧课程列表，避免"推荐了却找不到课"
+// 从学习路径跳到具体课程：优先按 courseId 精准命中课程表，避免"推荐了却找不到课"
 const openTopicInChat = (topic: string, courseId?: number) => {
   if (!topic) return
   const hit = courses.value.find((c: any) =>
@@ -1158,6 +1302,131 @@ const openTopicInChat = (topic: string, courseId?: number) => {
   else selectedTopic.value = topic
   activeTab.value = 'chat'
 }
+
+// ===== 探究工作台（右栏）：进度与足迹全部由已有学习记录推导，不新增数据表 =====
+const railCollapsed = ref(false)
+const questionDraft = ref('')
+
+const railSummary = computed<any>(() => learningPath.value?.summary || {})
+const railActivity = computed<any[]>(() => (learningPath.value?.activity || []).slice(0, 4))
+const railTypeCount = computed<Record<string, number>>(() => {
+  const counts: Record<string, number> = {}
+  ;(learningPath.value?.typeBreakdown || []).forEach((t: any) => { counts[t.key] = Number(t.count) || 0 })
+  return counts
+})
+
+const exploreSteps = computed(() => {
+  const t = railTypeCount.value
+  const asked = chatMessages.value.filter(m => m.type === 'user').length
+  const watched = (t.animation || 0) + (t.book || 0) + (t.programming || 0)
+  const quizzed = t.quiz || 0
+  const made = Number(railSummary.value.masteredCount || 0) + Number(railSummary.value.bookMade || 0)
+  const reflected = (learningPath.value?.roadmap || []).some((n: any) => n.selfRatedHard)
+  return [
+    { key: 'ask', label: '问', title: '提出问题', hint: asked ? `已提出 ${asked} 个问题` : '在对话里说出你的疑问', done: asked > 0 },
+    { key: 'watch', label: '探', title: '看讲解', hint: watched ? `看过 ${watched} 次讲解` : '看动画讲解或故事绘本', done: watched > 0 },
+    { key: 'try', label: '试', title: '做小试', hint: quizzed ? `做过 ${quizzed} 次云笺小试` : '去云笺小试做一轮', done: quizzed > 0 },
+    { key: 'made', label: '成', title: '有成果', hint: made ? `已点亮 ${made} 项` : '满分点亮一课或做本绘本', done: made > 0 },
+    { key: 'review', label: '顾', title: '回头看', hint: reflected ? '已标注偏难的题' : '给小试标一次难度', done: reflected },
+  ]
+})
+const railNextTip = computed(() =>
+  learningPath.value?.nextNode?.reason || '先在「当前课程」里选一节课，再把你想弄明白的问题说出来。')
+
+// 「我的问题」：读真表 inquiry_questions，不再从对话里临时推导
+const myQuestionCards = ref<any[]>([])
+const activeQuestion = computed(() =>
+  myQuestionCards.value.find((q: any) => q.status === 'open') || myQuestionCards.value[0] || null)
+
+const loadMyQuestions = async () => {
+  try {
+    const data: any = await studentApi.getQuestions({ courseId: selectedCourse.value?.id || undefined })
+    myQuestionCards.value = data?.questions || []
+  } catch (e) {
+    myQuestionCards.value = []
+  }
+}
+
+const continueQuestion = (q: string) => {
+  if (!q) return
+  activeTab.value = 'chat'
+  chatInput.value = q
+}
+
+// 顶部提问：先把这句话存成问题卡（inquiry_questions），再照常送进对话（chat_history）
+const askMyQuestion = async () => {
+  const q = questionDraft.value.trim()
+  if (!q || chatSending.value) return
+  activeTab.value = 'chat'
+  questionDraft.value = ''
+  try {
+    const res: any = await studentApi.createQuestion({
+      question: q, courseId: selectedCourse.value?.id || undefined,
+    })
+    if (res?.success) await loadMyQuestions()
+  } catch (e) { /* 问题卡保存失败不影响继续提问 */ }
+  chatInput.value = q
+  await nextTick()
+  await sendChat()
+}
+
+// ===== 验证小测：说「我明白了」之后出 1–2 题，成绩与解决状态一起落库 =====
+const verify = ref<{
+  open: boolean; id: number; title: string; loading: boolean
+  items: any[]; answers: number[]; result: any; message: string
+}>({ open: false, id: 0, title: '', loading: false, items: [], answers: [], result: null, message: '' })
+
+const canSubmitVerify = computed(() =>
+  verify.value.items.length > 0 && verify.value.answers.every(a => a >= 0))
+
+const openVerify = async () => {
+  // 优先验证还没解决的那条问题卡（与当前课程对齐）
+  const target = myQuestionCards.value.find((q: any) => q.status !== 'resolved') || myQuestionCards.value[0]
+  if (!target) {
+    verify.value = { open: true, id: 0, title: '', loading: false, items: [], answers: [],
+      result: null, message: '先在上方把你想弄明白的那句话存成问题卡，再来做验证。' }
+    return
+  }
+  verify.value = { open: true, id: target.id, title: target.question, loading: true,
+    items: [], answers: [], result: null, message: '' }
+  try {
+    const data: any = await studentApi.verifyQuestion(target.id, {})
+    if (data?.questions?.length) {
+      verify.value.items = data.questions
+      verify.value.answers = data.questions.map(() => -1)
+    } else {
+      verify.value.message = data?.message || '验证小测暂时生成不出题目'
+    }
+  } catch (e: any) {
+    verify.value.message = e?.response?.data?.message || '验证小测暂时打不开，请稍后再试'
+  } finally {
+    verify.value.loading = false
+  }
+}
+
+const pickVerify = (qi: number, oi: number) => {
+  const next = [...verify.value.answers]
+  next[qi] = oi
+  verify.value.answers = next
+}
+
+const submitVerify = async () => {
+  if (!canSubmitVerify.value) return
+  verify.value.loading = true
+  try {
+    const data: any = await studentApi.verifyQuestion(verify.value.id, {
+      questions: verify.value.items, answers: verify.value.answers,
+    })
+    verify.value.result = data
+    await loadMyQuestions()
+  } catch (e: any) {
+    verify.value.message = e?.response?.data?.message || '交卷失败，请稍后再试'
+  } finally {
+    verify.value.loading = false
+  }
+}
+
+const closeVerify = () => { verify.value.open = false }
 
 // ===== 切换标签时加载数据 =====
 watch(activeTab, async (tab) => {
@@ -1204,11 +1473,19 @@ const getDefaultCourses = () => {
       { id: 3, title: '和AI交朋友', description: '学会和AI对话', category: '互动体验', difficulty: 'easy' },
     ],
     upper_primary: [
-      { id: 10, title: '人工智能简介', description: '了解AI发展历程', category: '基础概念', difficulty: 'easy' },
-      { id: 11, title: '机器学习入门', description: '机器如何学习知识', category: '机器学习', difficulty: 'medium' },
-      { id: 12, title: '编程基础', description: '用Python写第一个程序', category: '编程实践', difficulty: 'medium' },
-      { id: 13, title: '算法思维', description: '排序算法初探', category: '算法思维', difficulty: 'medium' },
-      { id: 14, title: 'AI与生活', description: 'AI在身边的应用', category: '应用探索', difficulty: 'easy' },
+      { id: 10, title: '人工智能的梦想从哪里开始', description: '从古代自动机械和科幻故事认识人类对智能机器的想象', category: 'AI发展历程', difficulty: 'easy' },
+      { id: 11, title: '图灵与会思考的机器', description: '认识图灵和图灵测试，讨论机器能不能思考', category: 'AI发展历程', difficulty: 'easy' },
+      { id: 12, title: '人工智能正式诞生', description: '了解1956年达特茅斯会议以及“人工智能”名称的由来', category: 'AI发展历程', difficulty: 'easy' },
+      { id: 13, title: '早期AI：让机器学会推理', description: '认识符号推理、解题程序和早期聊天机器人', category: 'AI发展历程', difficulty: 'easy' },
+      { id: 14, title: '专家系统的兴起', description: '了解计算机如何利用知识和规则帮助医生、工程师解决问题', category: 'AI发展历程', difficulty: 'easy' },
+      { id: 15, title: '人工智能为什么经历寒冬', description: '认识早期AI遇到的困难，理解技术发展并非一帆风顺', category: 'AI发展历程', difficulty: 'medium' },
+      { id: 16, title: '机器开始从数据中学习', description: '了解人工智能如何从编写规则逐渐走向机器学习', category: 'AI发展历程', difficulty: 'medium' },
+      { id: 17, title: '从深蓝到阿尔法狗', description: '通过国际象棋和围棋认识AI计算、搜索与学习能力的进步', category: 'AI发展历程', difficulty: 'medium' },
+      { id: 18, title: '深度学习让AI更聪明', description: '了解神经网络如何推动图像识别、语音识别等技术发展', category: 'AI发展历程', difficulty: 'medium' },
+      { id: 19, title: '生成式AI与智能新时代', description: '认识大语言模型、AI绘画和智能助手，并思考安全、责任与未来', category: 'AI发展历程', difficulty: 'medium' },
+      { id: 20, title: '机器学习是什么', description: '了解机器学习的基本概念和用途', category: 'AI基础', difficulty: 'easy' },
+      { id: 21, title: '人机协作初体验', description: '借助AI完成学习任务，学习人与AI如何分工', category: 'AI基础', difficulty: 'medium' },
+      { id: 22, title: 'AI能做什么和不能做什么', description: '认识AI的能力边界', category: '伦理安全', difficulty: 'easy' },
     ],
     middle_school: [
       { id: 20, title: '机器学习原理', description: '监督与无监督学习', category: '机器学习', difficulty: 'medium' },
@@ -1241,6 +1518,12 @@ onMounted(async () => {
 
   // 加载课程
   await loadCourses()
+
+  // 我的问题：真表读取（不依赖是否选了课程）
+  loadMyQuestions()
+
+  // 进页面先让学生挑一门课：课程列表已从左侧栏改为居中弹窗
+  openCoursePicker()
 
   // 暂存的答题进度不在这里读：进入「云笺小试」时才拉取（见 activeTab 的 watch），
   // 免得每次进页面都多发一个请求、还挡住后面的聊天记录加载。
@@ -1279,64 +1562,56 @@ onMounted(async () => {
 
 <template>
 <div class="ai-learning-page">
-  <!-- 顶部栏：年级选择 + 当前主题 -->
+  <!-- 顶部信息栏：当前年级 + 当前课程（可再次打开选课弹窗）+ 我的问题 -->
   <div class="top-bar">
-    <div class="grade-selector">
-      <span class="grade-label">当前年级：</span>
-      <select v-model="grade" @change="changeGrade(grade)" class="grade-select">
-        <option v-for="opt in gradeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
-      </select>
+    <div class="top-bar-main">
+      <div class="grade-selector">
+        <span class="grade-label">当前年级：</span>
+        <select v-model="grade" @change="changeGrade(grade)" class="grade-select">
+          <option v-for="opt in gradeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+        </select>
+      </div>
+      <button ref="courseSelectorRef" type="button" class="course-selector"
+              :class="{ 'is-empty': !selectedCourse, 'is-open': coursePickerOpen }"
+              aria-haspopup="dialog" :aria-expanded="coursePickerOpen"
+              @click="openCoursePicker">
+        <span class="course-selector-label">当前课程：</span>
+        <span class="course-selector-name">{{ selectedCourse ? selectedCourse.title : '未选择课程' }}</span>
+        <span class="course-selector-switch">{{ selectedCourse ? '换课' : '去选择' }}</span>
+      </button>
+      <div v-if="selectedTopic && selectedTopic !== selectedCourse?.title" class="current-topic">
+        <span class="topic-tag">当前主题</span>
+        <span class="topic-name">{{ selectedTopic }}</span>
+      </div>
     </div>
-    <div v-if="selectedTopic" class="current-topic">
-      <span class="topic-tag">当前主题</span>
-      <span class="topic-name">{{ selectedTopic }}</span>
+    <!-- 我的问题：真表 inquiry_questions，提问即落库，可改状态、可一键验证 -->
+    <div class="my-question">
+      <span class="my-question-head">我的问题<em v-if="myQuestionCards.length">{{ myQuestionCards.length }}</em></span>
+      <button v-if="activeQuestion" type="button" class="my-question-latest"
+              :title="activeQuestion.question" @click="continueQuestion(activeQuestion.question)">
+        {{ activeQuestion.statusLabel }}：{{ activeQuestion.question }}
+      </button>
+      <input v-model="questionDraft" type="text" placeholder="这节课你想弄明白什么？"
+             aria-label="我的问题" @keyup.enter="askMyQuestion" :disabled="chatSending" />
+      <button class="my-question-send" @click="askMyQuestion" :disabled="!questionDraft.trim() || chatSending">提问</button>
+      <router-link class="my-question-all" to="/student/questions">全部问题 →</router-link>
     </div>
   </div>
 
   <div class="main-layout">
-    <!-- 左侧：课程列表 -->
-    <aside class="course-panel" :class="{ 'is-collapsed': coursePanelCollapsed }" aria-label="课程选择">
-      <div v-show="!coursePanelCollapsed" class="course-panel-header">
-        <h3 class="panel-title">AI通识课程</h3>
-      </div>
-      <div class="course-panel-handle">
-        <button class="course-panel-toggle" type="button"
-                :aria-expanded="!coursePanelCollapsed" aria-controls="ai-course-list"
-                :aria-label="coursePanelCollapsed ? '展开课程列表' : '收起课程列表'"
-                @click="coursePanelCollapsed = !coursePanelCollapsed">
-          <span aria-hidden="true">{{ coursePanelCollapsed ? '»' : '«' }}</span>
-        </button>
-      </div>
-      <div v-show="!coursePanelCollapsed" id="ai-course-list" class="course-list">
-        <div v-for="(coursesInCat, cat) in courseCategories" :key="cat" class="course-category">
-          <div class="category-name">{{ cat }}</div>
-          <div v-for="c in coursesInCat" :key="c.id"
-               class="course-item"
-               :class="{ active: selectedCourse?.id === c.id }"
-               @click="selectCourse(c)">
-            <div class="course-title">
-              {{ c.title }}
-            </div>
-            <div class="course-desc">{{ c.description }}</div>
-            <span class="difficulty-badge" :class="c.difficulty">
-              {{ c.difficulty === 'easy' ? '入门' : c.difficulty === 'medium' ? '进阶' : '挑战' }}
-            </span>
-          </div>
-        </div>
-      </div>
-    </aside>
-
-    <!-- 右侧：功能区域 -->
+    <!-- 功能区域 -->
     <div class="content-area">
       <!-- 标签页 -->
       <div class="tab-bar">
-        <button v-for="tab in tabs" :key="tab.key"
-                class="tab-btn"
-                :class="{ active: activeTab === tab.key }"
-                @click="activeTab = tab.key">
-          <span class="tab-icon">{{ tab.icon }}</span>
-          <span class="tab-label">{{ tab.key === 'book' && grade === 'high_school' ? '在线编程' : tab.key === 'animation' && grade === 'high_school' ? '算法讲解' : tab.label }}</span>
-        </button>
+        <template v-for="(tab, i) in tabs" :key="tab.key">
+          <span v-if="i === 0 || tabs[i - 1].group !== tab.group" class="tab-group-label">{{ tab.group }}</span>
+          <button class="tab-btn"
+                  :class="{ active: activeTab === tab.key }"
+                  @click="activeTab = tab.key">
+            <span class="tab-icon">{{ tab.icon }}</span>
+            <span class="tab-label">{{ tab.key === 'book' && grade === 'high_school' ? '在线编程' : tab.key === 'animation' && grade === 'high_school' ? '算法讲解' : tab.label }}</span>
+          </button>
+        </template>
       </div>
 
       <!-- 对话 -->
@@ -1384,6 +1659,11 @@ onMounted(async () => {
               </div>
               <!-- 操作按钮：在气泡右下角 -->
               <div v-if="msg.id !== 0 && editingMsgId !== msg.id" class="bubble-footer">
+                <!-- 探究出口：说「我明白了」就出 1–2 题验证，结果与问题状态一起落库 -->
+                <button v-if="msg.type === 'assistant'" class="msg-action-btn understand-btn"
+                        @click="openVerify()" title="做一次小验证，把这条问题标为已解决">
+                  我明白了
+                </button>
                 <button v-if="msg.type === 'user'" class="msg-action-btn" @click="startEdit(msg)" title="修改此条消息">
                   修改
                 </button>
@@ -1437,7 +1717,7 @@ onMounted(async () => {
               当前专题：{{ selectedTopic }} - 点击下方资料链接进行学习
             </p>
             <p class="materials-hint" v-else>
-              请先在左侧选择一个课程专题，查看对应的学习资料
+              请先在「当前课程」中选择一个课程专题，查看对应的学习资料
             </p>
           </div>
 
@@ -1462,7 +1742,7 @@ onMounted(async () => {
           <div v-else class="empty-state">
             <div class="empty-icon">[资料]</div>
             <p v-if="selectedCourse">暂无学习资料，请稍后再试</p>
-            <p v-else>请先在左侧选择一个课程专题</p>
+            <p v-else>请先在「当前课程」中选择一个课程专题</p>
           </div>
         </template>
 
@@ -1506,7 +1786,7 @@ onMounted(async () => {
       <div v-if="activeTab === 'quiz'" class="tab-content quiz-tab">
         <div class="quiz-header">
           <h3>云笺小试</h3>
-          <p class="quiz-hint">答对每题奖励3积分！</p>
+          <p class="quiz-hint">答对每题宠物经验 +3！</p>
           <p v-if="supportMessage" class="quiz-hint" role="status">{{ supportMessage }}</p>
           <p class="quiz-hint">卡住的时候可以找{{ teacherName }}一起看看，累了就先休息，进度会帮你保存到账号里，换个设备登录也能接着做。</p>
           <div class="quiz-btns">
@@ -1619,10 +1899,13 @@ onMounted(async () => {
               答对 {{ quizResult?.correct }} / {{ quizResult?.total }} 题
             </div>
             <div v-if="quizResult?.correct === quizResult?.total" class="perfect-bonus">
-              完美通关！额外奖励5积分！
+              完美通关！额外奖励 5 经验！
             </div>
             <div class="reward-info">
-              获得积分：+{{ (quizResult?.correct || 0) * 3 + (quizResult?.correct === quizResult?.total ? 5 : 0) }}
+              获得经验：+{{ quizResult?.expGain ?? ((quizResult?.correct || 0) * 3 + (quizResult?.correct === quizResult?.total ? 5 : 0)) }}
+            </div>
+            <div v-if="quizResult?.levelUp" class="perfect-bonus">
+              宠物升级到 {{ quizResult?.petLevel }} 级！
             </div>
           </div>
         </div>
@@ -2070,9 +2353,51 @@ onMounted(async () => {
         </div>
       </div>
     </div>
-  </div>
 
-  <!-- 难题反馈弹窗：请教过老师之后，学生做完这题评价难度 -->
+    <!-- 右侧：探究工作台（进度 + 足迹 + 下一步），数据全部来自学习路径汇总 -->
+    <aside class="explore-rail" :class="{ 'is-collapsed': railCollapsed }" aria-label="探究工作台">
+      <div class="rail-top">
+        <h3 v-show="!railCollapsed" class="rail-heading">探究工作台</h3>
+        <button class="rail-toggle" type="button"
+                :aria-label="railCollapsed ? '展开探究工作台' : '收起探究工作台'"
+                @click="railCollapsed = !railCollapsed">
+          <span aria-hidden="true">{{ railCollapsed ? '«' : '»' }}</span>
+        </button>
+      </div>
+      <div v-show="!railCollapsed" class="rail-body">
+        <section class="rail-block">
+          <p class="rail-label">探究进度</p>
+          <ul class="rail-steps">
+            <li v-for="s in exploreSteps" :key="s.key" :class="{ done: s.done }">
+              <i class="rail-dot">{{ s.label }}</i>
+              <div>
+                <strong>{{ s.title }}</strong>
+                <span>{{ s.hint }}</span>
+              </div>
+            </li>
+          </ul>
+        </section>
+
+        <section class="rail-block">
+          <p class="rail-label">过程记录</p>
+          <ul v-if="railActivity.length" class="rail-feed">
+            <li v-for="(a, i) in railActivity" :key="i">
+              <span class="feed-type">{{ a.typeLabel }}</span>
+              <span class="feed-topic" :title="a.topic">{{ a.topic }}</span>
+              <span class="feed-time">{{ a.time }}</span>
+            </li>
+          </ul>
+          <p v-else class="rail-empty">学完一课后，这里会留下你的足迹。</p>
+        </section>
+
+        <section class="rail-block">
+          <p class="rail-label">下一步</p>
+          <p class="rail-next">{{ railNextTip }}</p>
+          <router-link class="rail-cta" to="/student/growth-diary">写一条成果 / 反思 →</router-link>
+        </section>
+      </div>
+    </aside>
+  </div>
   <div v-if="ratingOpen" class="rate-mask">
     <div class="rate-dialog">
       <div class="rate-illustration">🌟</div>
@@ -2099,16 +2424,145 @@ onMounted(async () => {
       </div>
     </div>
   </div>
+
+  <!-- 课程选择弹窗：进页面居中弹出，选好后关闭；也可以从顶部「当前课程」再次打开 -->
+  <Teleport to="body">
+    <div v-if="coursePickerOpen" class="picker-mask" @click.self="requestCloseCoursePicker">
+      <div ref="pickerDialogRef" class="picker-dialog" role="dialog" aria-modal="true"
+           aria-labelledby="picker-title" aria-describedby="picker-sub" @keydown="onPickerKeydown">
+        <header class="picker-head">
+          <div class="picker-head-text">
+            <h2 id="picker-title">请选择一门你想学习的课程</h2>
+            <p id="picker-sub" class="picker-sub">
+              {{ gradeName }} · 共 {{ pickerStats.total }} 门 · 学过 {{ pickerStats.learned }} 门 · 已掌握 {{ pickerStats.mastered }} 门
+            </p>
+          </div>
+          <button v-if="selectedCourse" type="button" class="picker-close"
+                  aria-label="关闭课程选择" @click="closeCoursePicker">×</button>
+        </header>
+
+        <div class="picker-toolbar">
+          <div class="picker-grades" role="group" aria-label="按年级切换课程">
+            <button v-for="opt in gradeOptions" :key="opt.value" type="button" class="picker-grade"
+                    :class="{ active: grade === opt.value }" @click="changeGrade(opt.value)">
+              {{ shortGradeLabel(opt.value) }}
+            </button>
+          </div>
+          <div class="picker-search">
+            <input ref="pickerSearchRef" v-model="courseSearch" type="search"
+                   placeholder="搜索课程名 / 学科 / 关键词" aria-label="搜索课程"
+                   @keydown.enter.prevent="onPickerEnter" />
+          </div>
+          <div class="picker-filters" role="group" aria-label="按学习状态筛选">
+            <button v-for="f in courseStatusFilters" :key="f.key" type="button" class="picker-filter"
+                    :class="{ active: courseStatusFilter === f.key }"
+                    @click="courseStatusFilter = f.key">
+              {{ f.label }}<em>{{ pickerFilterCount(f.key) }}</em>
+            </button>
+          </div>
+        </div>
+
+        <div class="picker-body">
+          <section v-for="g in pickerGroups" :key="g.name" class="picker-group">
+            <div class="picker-group-head">
+              <h3>{{ g.name }}</h3>
+              <span>{{ g.items.length }} 门</span>
+            </div>
+            <div class="picker-grid">
+              <button v-for="c in g.items" :key="c.id" type="button" class="picker-card"
+                      :class="{ selected: selectedCourse?.id === c.id, focused: pickerActiveIdx === pickerIndexMap[String(c.id)] }"
+                      @click="chooseCourse(c)" @mouseenter="pickerActiveIdx = pickerIndexMap[String(c.id)]">
+                <span class="picker-card-top">
+                  <span class="picker-card-title">{{ c.title }}</span>
+                  <span v-if="selectedCourse?.id === c.id" class="picker-card-current">当前</span>
+                </span>
+                <span class="picker-card-desc">{{ c.description }}</span>
+                <span class="picker-card-meta">
+                  <span class="picker-diff" :class="c.difficulty">{{ difficultyText(c.difficulty) }}</span>
+                  <span class="picker-state" :class="c.meta.status">{{ courseStatusText(c.meta.status) }}</span>
+                  <span v-if="c.meta.studyCount" class="picker-stat">学习 {{ c.meta.studyCount }} 次</span>
+                  <span v-if="c.meta.bestScore !== null && c.meta.bestScore !== undefined" class="picker-stat">最好 {{ c.meta.bestScore }} 分</span>
+                  <span v-if="c.meta.lastTime" class="picker-stat">最近 {{ c.meta.lastTime }}</span>
+                </span>
+                <span v-if="c.meta.status !== 'todo'" class="picker-card-progress">
+                  <span class="picker-bar"><i :style="{ width: (c.meta.progress || 0) + '%' }"></i></span>
+                  <b>{{ c.meta.status === 'mastered' ? '已点亮' : '学到 ' + (c.meta.progress || 0) + '%' }}</b>
+                </span>
+                <span class="picker-card-hint">{{ c.meta.hint }}</span>
+              </button>
+            </div>
+          </section>
+          <p v-if="!pickerGroups.length" class="picker-empty">没有符合条件的课程，换个关键词或筛选条件试试。</p>
+        </div>
+
+        <footer class="picker-foot">
+          <span class="picker-foot-tip">
+            <template v-if="selectedCourse">↑↓ 移动 · Enter 进入 · Esc 关闭</template>
+            <template v-else>请先选一门课程，选好才能开始学习</template>
+          </span>
+          <button v-if="selectedCourse" type="button" class="tool-btn" @click="closeCoursePicker">取消</button>
+        </footer>
+      </div>
+    </div>
+  </Teleport>
+
+  <!-- 「我明白了」→ 验证小测：1–2 题，交卷后分数写入学习记录，问题标为已解决 -->
+  <div v-if="verify.open" class="verify-mask" @click.self="closeVerify">
+    <div class="verify-box">
+      <div class="verify-head">
+        <h3>{{ verify.result ? '验证结果' : '用 1–2 道小题验证一下' }}</h3>
+        <button class="verify-close" @click="closeVerify">关闭</button>
+      </div>
+      <p v-if="verify.title" class="verify-question">{{ verify.title }}</p>
+
+      <p v-if="verify.loading" class="verify-tip">正在准备题目…</p>
+      <p v-else-if="verify.message" class="verify-tip is-error">{{ verify.message }}</p>
+
+      <template v-if="!verify.result && verify.items.length">
+        <div v-for="(item, qi) in verify.items" :key="qi" class="verify-item">
+          <p class="verify-ask">{{ qi + 1 }}. {{ item.question }}</p>
+          <button v-for="(opt, oi) in item.options" :key="oi" class="verify-opt"
+                  :class="{ picked: verify.answers[qi] === oi }" @click="pickVerify(Number(qi), Number(oi))">
+            {{ String.fromCharCode(65 + Number(oi)) }}. {{ opt }}
+          </button>
+        </div>
+      </template>
+
+      <div v-if="verify.result" class="verify-result">
+        <p class="verify-score">
+          <strong>{{ verify.result.score }}</strong> 分
+          <span>（{{ verify.result.correct }}/{{ verify.result.total }} 题）</span>
+        </p>
+        <ul class="verify-detail">
+          <li v-for="(d, i) in verify.result.details" :key="i">
+            <span :class="d.isCorrect ? 'ok' : 'no'">{{ d.isCorrect ? '√' : '×' }}</span>{{ d.question }}
+            <em v-if="!d.isCorrect">正确答案：{{ String.fromCharCode(65 + Number(d.correctAnswer)) }} · {{ d.explanation }}</em>
+          </li>
+        </ul>
+        <p class="verify-note">
+          {{ verify.result.score >= 60
+            ? '验证通过：这个问题已标为「已解决」，成绩也写进了学习记录。'
+            : '这次没到 60 分，问题保持原来的状态；看一遍资料后再验证一次。' }}
+        </p>
+      </div>
+
+      <div class="verify-foot">
+        <button v-if="!verify.result" class="verify-submit"
+                :disabled="!canSubmitVerify || verify.loading" @click="submitVerify">交卷</button>
+        <button v-else class="verify-submit" @click="closeVerify">知道了</button>
+      </div>
+    </div>
+  </div>
 </div>
 </template>
 
 <style scoped>
-.teacher-intro { display: flex; align-items: center; gap: 18px; padding: 18px 22px; background: #fff8e8; border-bottom: 1px solid #eee3c8; }
-.teacher-intro.senior { background: #eef6fa; border-color: #dbe8f0; }
+.teacher-intro { display: flex; align-items: center; gap: 18px; padding: 18px 22px; background: #f6efe4; border-bottom: 1px solid #eee3c8; }
+.teacher-intro.senior { background: #f1f0ea; border-color: #dbe8f0; }
 .teacher-intro img { width: 82px; height: 82px; border-radius: 20px; object-fit: cover; flex-shrink: 0; }
 .teacher-intro h3 { margin: 0 0 8px; font-size: 19px; color: #444; }
 .teacher-intro small { display: inline-block; font-size: 11px; font-weight: normal; color: #777; margin-left: 6px; }
-.teacher-intro p { margin: 0; font-size: 13px; line-height: 1.7; color: #666; }
+.teacher-intro p { margin: 0; font-size: 13px; line-height: 1.7; color: #5c4f47; }
 .teacher-speaker { display: block; margin-bottom: 5px; font-size: 12px; color: #786a9a; }
 
 .ai-learning-page {
@@ -2119,29 +2573,54 @@ onMounted(async () => {
   gap: 12px;
 }
 
-/* 顶部栏 */
+/* 顶部栏：年级 + 当前课程 + 我的问题（课程列表腾出左栏后并入这里） */
 .top-bar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
   background: white;
   padding: 12px 20px;
   border-radius: 12px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
   flex-shrink: 0;
 }
+.top-bar-main { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; min-width: 0; }
 .grade-selector { display: flex; align-items: center; gap: 8px; }
-.grade-label { font-size: 14px; color: #666; font-weight: 500; }
+.grade-label { font-size: 14px; color: #5c4f47; font-weight: 500; }
 .grade-select {
-  padding: 6px 16px; border: 2px solid #ffb74d; border-radius: 20px;
-  font-size: 14px; color: #333; outline: none; cursor: pointer; background: white;
+  padding: 6px 16px; border: 2px solid #b86f5c; border-radius: 20px;
+  font-size: 14px; color: #1c2a22; outline: none; cursor: pointer; background: white;
 }
-.current-topic { display: flex; align-items: center; gap: 8px; }
+/* 当前课程：点一下就能重新打开选课弹窗 */
+.course-selector {
+  display: inline-flex; align-items: center; gap: 8px;
+  max-width: 360px; padding: 5px 6px 5px 12px;
+  border: 2px solid #b86f5c; border-radius: 20px; background: #fff;
+  font-family: inherit; cursor: pointer; transition: all 0.2s;
+}
+.course-selector:hover { background: #f9efe9; }
+.course-selector.is-empty { border-style: dashed; border-color: #c5bbad; }
+.course-selector.is-empty .course-selector-name { color: #8e8478; font-weight: 500; }
+.course-selector:focus-visible { outline: 2px solid #b56820; outline-offset: 2px; }
+.course-selector-label { flex-shrink: 0; font-size: 13px; color: #5c4f47; font-weight: 500; }
+.course-selector-name {
+  font-size: 14px; font-weight: 600; color: #1c2a22;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.course-selector-switch {
+  flex-shrink: 0; font-size: 11.5px; font-weight: 600; color: #fff;
+  background: #b86f5c; border-radius: 999px; padding: 3px 10px;
+}
+.current-topic { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .topic-tag {
-  font-size: 12px; color: #fff; background: #ffb74d; padding: 4px 10px;
+  flex-shrink: 0; font-size: 12px; color: #fff; background: #b86f5c; padding: 4px 10px;
   border-radius: 12px;
 }
-.topic-name { font-size: 15px; font-weight: 600; color: #f48d45; }
+.topic-name {
+  font-size: 15px; font-weight: 600; color: #b86f5c;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 /* 主布局 */
 .main-layout {
@@ -2151,60 +2630,7 @@ onMounted(async () => {
   min-height: 0;
 }
 
-/* 课程面板 */
-.course-panel {
-  width: 260px;
-  background: white;
-  border-radius: 12px;
-  padding: 16px;
-  position: relative;
-  display: flex; flex-direction: column; min-height: 0;
-  overflow: visible;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
-  flex-shrink: 0;
-}
-.course-panel.is-collapsed { width: 8px; padding: 0; }
-.course-panel .course-list { flex: 1; min-height: 0; overflow-y: auto; }
-.course-panel-handle {
-  position: absolute; right: -12px; top: 0; bottom: 0;
-  width: 28px; z-index: 5; display: flex; align-items: center; justify-content: center;
-}
-.course-panel-header {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 8px; margin-bottom: 12px;
-}
-.panel-title { font-size: 16px; color: #333; margin: 0; font-weight: 600; }
-.course-panel-toggle {
-  display: flex; align-items: center; justify-content: center;
-  width: 24px; height: 52px; padding: 0; border: none;
-  background: transparent; color: #97551e;
-  cursor: pointer; transform: translateY(-60px);
-}
-.course-panel-toggle > span { font-size: 28px; line-height: 1; }
-.course-panel-toggle:hover { color: #d97716; }
-.course-panel-toggle:focus-visible { outline: 2px solid #b56820; outline-offset: 2px; }
-.course-list { display: flex; flex-direction: column; gap: 12px; }
-.category-name {
-  font-size: 12px; color: #999; font-weight: 600;
-  padding: 4px 0; border-bottom: 1px solid #f0f0f0;
-}
-.course-item {
-  padding: 10px 12px; border-radius: 8px; cursor: pointer;
-  transition: all 0.2s; border: 2px solid transparent; position: relative;
-}
-.course-item:hover { background: #fff8e1; }
-.course-item.active { background: #fff3e0; border-color: #ffb74d; }
-.course-title { font-size: 14px; font-weight: 600; color: #333; margin-bottom: 4px; }
-.course-desc { font-size: 12px; color: #888; }
-.difficulty-badge {
-  position: absolute; top: 8px; right: 8px;
-  font-size: 10px; padding: 2px 6px; border-radius: 8px; font-weight: 500;
-}
-.difficulty-badge.easy { background: #e8f5e9; color: #4caf50; }
-.difficulty-badge.medium { background: #fff3e0; color: #ff9800; }
-.difficulty-badge.hard { background: #ffebee; color: #f44336; }
-
-/* 内容区域 */
+/* 内容区域（左栏课程列表改为弹窗后，内容区独占腾出来的宽度） */
 .content-area {
   flex: 1; display: flex; flex-direction: column;
   background: white; border-radius: 12px; overflow: hidden;
@@ -2214,47 +2640,47 @@ onMounted(async () => {
 /* 标签栏 */
 .tab-bar {
   display: flex; gap: 4px; padding: 8px 12px;
-  background: #fafafa; border-bottom: 1px solid #eee; flex-shrink: 0;
+  background: #faf6f0; border-bottom: 1px solid #ece4d9; flex-shrink: 0;
 }
 .tab-btn {
   display: flex; align-items: center; gap: 6px;
   padding: 8px 16px; border: none; background: transparent;
-  border-radius: 8px; cursor: pointer; font-size: 14px; color: #666;
+  border-radius: 8px; cursor: pointer; font-size: 14px; color: #5c4f47;
   transition: all 0.2s;
 }
-.tab-btn:hover { background: #fff3e0; }
-.tab-btn.active { background: #ffb74d; color: white; }
+.tab-btn:hover { background: #f6efe4; }
+.tab-btn.active { background: #b86f5c; color: white; }
 .tab-icon {
   font-size: 14px; font-weight: 600; min-width: 20px; text-align: center;
-  background: rgba(255,183,77,0.15); border-radius: 4px; padding: 2px 6px;
+  background: rgba(184, 111, 92,0.15); border-radius: 4px; padding: 2px 6px;
 }
 .tab-btn.active .tab-icon { background: rgba(255,255,255,0.25); }
 
 /* 通用样式 */
 .action-btn {
-  padding: 10px 24px; background: #ffb74d; color: white; border: none;
+  padding: 10px 24px; background: #b86f5c; color: white; border: none;
   border-radius: 20px; font-size: 14px; cursor: pointer; transition: all 0.3s;
 }
-.action-btn:hover { background: #ff9800; transform: scale(1.03); }
-.action-btn:disabled { background: #ccc; cursor: not-allowed; transform: none; }
-.action-btn.primary { background: #4caf50; }
+.action-btn:hover { background: #a35a47; transform: scale(1.03); }
+.action-btn:disabled { background: #c5bbad; cursor: not-allowed; transform: none; }
+.action-btn.primary { background: #6f927f; }
 .action-btn.primary:hover { background: #43a047; }
 
 .loading-state {
   display: flex; flex-direction: column; align-items: center;
-  justify-content: center; padding: 60px; gap: 12px; color: #999;
+  justify-content: center; padding: 60px; gap: 12px; color: #8e8478;
 }
 .loading-spinner {
-  width: 40px; height: 40px; border: 4px solid #fff3e0;
-  border-top-color: #ffb74d; border-radius: 50%; animation: spin 0.8s linear infinite;
+  width: 40px; height: 40px; border: 4px solid #f6efe4;
+  border-top-color: #b86f5c; border-radius: 50%; animation: spin 0.8s linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .empty-state {
   display: flex; flex-direction: column; align-items: center;
-  justify-content: center; padding: 60px; gap: 8px; color: #bbb;
+  justify-content: center; padding: 60px; gap: 8px; color: #c5bbad;
 }
-.empty-icon { font-size: 32px; color: #ffb74d; font-weight: 600; }
+.empty-icon { font-size: 32px; color: #b86f5c; font-weight: 600; }
 
 /* 对话 */
 .tab-content { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -2263,19 +2689,19 @@ onMounted(async () => {
 /* 聊天管理工具栏 */
 .chat-toolbar {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 8px 16px; background: #fff8e1; border-bottom: 1px solid #ffe0b2;
+  padding: 8px 16px; background: #f6efe4; border-bottom: 1px solid #f1e6db;
   flex-shrink: 0;
 }
 .chat-toolbar-info { font-size: 13px; color: #e65100; font-weight: 500; }
 .chat-toolbar-actions { display: flex; gap: 8px; }
 .tool-btn {
-  padding: 4px 14px; border: 1px solid #ffb74d; background: white;
-  color: #ff9800; border-radius: 14px; font-size: 12px; cursor: pointer;
+  padding: 4px 14px; border: 1px solid #b86f5c; background: white;
+  color: #a35a47; border-radius: 14px; font-size: 12px; cursor: pointer;
   transition: all 0.2s;
 }
-.tool-btn:hover { background: #ffb74d; color: white; }
-.clear-btn { border-color: #ef5350; color: #ef5350; }
-.clear-btn:hover { background: #ef5350; color: white; }
+.tool-btn:hover { background: #b86f5c; color: white; }
+.clear-btn { border-color: #b3402f; color: #b3402f; }
+.clear-btn:hover { background: #b3402f; color: white; }
 
 .chat-messages {
   flex: 1; overflow-y: auto; padding: 16px; display: flex;
@@ -2285,28 +2711,29 @@ onMounted(async () => {
 .chat-msg.msg-user { flex-direction: row-reverse; }
 .chat-avatar {
   width: 40px; height: 40px; border-radius: 50%; object-fit: cover;
-  flex-shrink: 0; border: 2px solid #ffb74d;
+  flex-shrink: 0; border: 2px solid #b86f5c;
 }
-.chat-bubble-wrap { position: relative; max-width: 85%; }
+/* 内容区变宽后限制气泡宽度，避免长句被拉成一整行 */
+.chat-bubble-wrap { position: relative; max-width: min(85%, 820px); }
 .bubble-footer { display: flex; gap: 6px; justify-content: flex-end; margin-top: 4px; }
 .msg-ai .bubble-footer { justify-content: flex-start; }
 .msg-action-btn {
-  padding: 2px 10px; border: 1px solid #ddd; background: white;
-  color: #999; border-radius: 10px; font-size: 11px; cursor: pointer;
+  padding: 2px 10px; border: 1px solid #d8cfc3; background: white;
+  color: #8e8478; border-radius: 10px; font-size: 11px; cursor: pointer;
   transition: all 0.2s;
 }
-.msg-action-btn:hover { border-color: #ffb74d; color: #ff9800; background: #fff8e1; }
-.msg-action-btn.delete-action { border-color: #ffcdd2; color: #ef5350; }
-.msg-action-btn.delete-action:hover { border-color: #ef5350; color: white; background: #ef5350; }
-.msg-action-btn.save-btn { border-color: #c8e6c9; color: #4caf50; }
-.msg-action-btn.save-btn:hover { border-color: #4caf50; color: white; background: #4caf50; }
-.msg-action-btn.cancel-btn { border-color: #ddd; color: #999; }
-.msg-action-btn.cancel-btn:hover { border-color: #999; color: white; background: #999; }
+.msg-action-btn:hover { border-color: #b86f5c; color: #a35a47; background: #f6efe4; }
+.msg-action-btn.delete-action { border-color: #ffcdd2; color: #b3402f; }
+.msg-action-btn.delete-action:hover { border-color: #b3402f; color: white; background: #b3402f; }
+.msg-action-btn.save-btn { border-color: #c8e6c9; color: #6f927f; }
+.msg-action-btn.save-btn:hover { border-color: #6f927f; color: white; background: #6f927f; }
+.msg-action-btn.cancel-btn { border-color: #d8cfc3; color: #8e8478; }
+.msg-action-btn.cancel-btn:hover { border-color: #8e8478; color: white; background: #8e8478; }
 
 /* 编辑区域 */
 .chat-edit-area { padding: 8px; background: white; border-radius: 16px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
 .edit-textarea {
-  width: 100%; min-height: 60px; padding: 8px 10px; border: 2px solid #ffb74d;
+  width: 100%; min-height: 60px; padding: 8px 10px; border: 2px solid #b86f5c;
   border-radius: 10px; font-size: 14px; line-height: 1.5; resize: vertical;
   outline: none; font-family: inherit; box-sizing: border-box;
 }
@@ -2315,13 +2742,13 @@ onMounted(async () => {
   padding: 10px 16px; border-radius: 16px;
   font-size: 14px; line-height: 1.6; word-break: break-word;
 }
-.msg-ai .chat-bubble { background: white; color: #333; border-bottom-left-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
-.msg-user .chat-bubble { background: #ffb74d; color: white; border-bottom-right-radius: 4px; }
+.msg-ai .chat-bubble { background: white; color: #1c2a22; border-bottom-left-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
+.msg-user .chat-bubble { background: #b86f5c; color: white; border-bottom-right-radius: 4px; }
 .bubble-content { white-space: pre-wrap; }
 .bubble-time { font-size: 10px; opacity: 0.6; margin-top: 4px; }
 .typing { display: flex; gap: 4px; align-items: center; padding: 14px 20px; }
 .typing .dot {
-  width: 8px; height: 8px; background: #ffb74d; border-radius: 50%;
+  width: 8px; height: 8px; background: #b86f5c; border-radius: 50%;
   animation: bounce 1.4s infinite;
 }
 .typing .dot:nth-child(2) { animation-delay: 0.2s; }
@@ -2330,71 +2757,71 @@ onMounted(async () => {
   0%, 60%, 100% { transform: translateY(0); }
   30% { transform: translateY(-8px); }
 }
-.quick-questions { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 16px; border-top: 1px solid #eee; flex-shrink: 0; }
+.quick-questions { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 16px; border-top: 1px solid #ece4d9; flex-shrink: 0; }
 .quick-q-btn {
-  padding: 6px 14px; background: #f5f5f5; border: none; border-radius: 16px;
-  font-size: 12px; color: #666; cursor: pointer; transition: all 0.2s;
+  padding: 6px 14px; background: #f2ece3; border: none; border-radius: 16px;
+  font-size: 12px; color: #5c4f47; cursor: pointer; transition: all 0.2s;
 }
-.quick-q-btn:hover { background: #ffb74d; color: white; }
-.chat-input-area { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid #eee; background: white; flex-shrink: 0; }
+.quick-q-btn:hover { background: #b86f5c; color: white; }
+.chat-input-area { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid #ece4d9; background: white; flex-shrink: 0; }
 .chat-input-area input {
-  flex: 1; padding: 10px 16px; border: 2px solid #e0e0e0;
+  flex: 1; padding: 10px 16px; border: 2px solid #e2d9cc;
   border-radius: 20px; font-size: 14px; outline: none; transition: border-color 0.2s;
 }
-.chat-input-area input:focus { border-color: #ffb74d; }
+.chat-input-area input:focus { border-color: #b86f5c; }
 .send-btn {
-  padding: 10px 24px; background: #ffb74d; color: white; border: none;
+  padding: 10px 24px; background: #b86f5c; color: white; border: none;
   border-radius: 20px; font-size: 14px; cursor: pointer; transition: all 0.2s;
 }
-.send-btn:hover { background: #ff9800; }
-.send-btn:disabled { background: #ccc; cursor: not-allowed; }
+.send-btn:hover { background: #a35a47; }
+.send-btn:disabled { background: #c5bbad; cursor: not-allowed; }
 
 /* 学习资料 */
 .materials-tab { padding: 20px; overflow-y: auto; }
 .materials-sub-tabs {
   display: flex; gap: 8px; justify-content: center; margin-bottom: 16px;
-  border-bottom: 2px solid #eee; padding-bottom: 8px;
+  border-bottom: 2px solid #ece4d9; padding-bottom: 8px;
 }
 .sub-tab-btn {
   padding: 6px 20px; border: none; background: none; cursor: pointer;
-  font-size: 14px; color: #888; border-radius: 20px; transition: all 0.2s;
+  font-size: 14px; color: #7c7268; border-radius: 20px; transition: all 0.2s;
 }
-.sub-tab-btn:hover { color: #ff9800; background: #fff3e0; }
-.sub-tab-btn.active { color: #fff; background: #ff9800; font-weight: 600; }
+.sub-tab-btn:hover { color: #a35a47; background: #f6efe4; }
+.sub-tab-btn.active { color: #fff; background: #a35a47; font-weight: 600; }
 .materials-header { text-align: center; margin-bottom: 20px; }
-.materials-header h3 { font-size: 20px; color: #333; margin-bottom: 8px; }
-.materials-hint { font-size: 13px; color: #888; margin-bottom: 12px; }
-.materials-list { display: flex; flex-direction: column; gap: 12px; max-width: 700px; margin: 0 auto; }
+.materials-header h3 { font-size: 20px; color: #1c2a22; margin-bottom: 8px; }
+.materials-hint { font-size: 13px; color: #7c7268; margin-bottom: 12px; }
+.materials-list { display: flex; flex-direction: column; gap: 12px; max-width: 900px; margin: 0 auto; }
 .material-card {
   display: flex; align-items: center; gap: 14px; padding: 14px 18px;
-  background: #f9f9f9; border-radius: 12px; border: 2px solid #eee;
+  background: #f9f9f9; border-radius: 12px; border: 2px solid #ece4d9;
   text-decoration: none; transition: all 0.2s; cursor: pointer;
 }
-.material-card:hover { border-color: #ffb74d; background: #fff8e1; transform: translateX(4px); }
+.material-card:hover { border-color: #b86f5c; background: #f6efe4; transform: translateX(4px); }
 .material-icon {
-  font-size: 14px; font-weight: 600; color: #ff9800;
-  background: #fff3e0; padding: 8px 10px; border-radius: 8px;
+  font-size: 14px; font-weight: 600; color: #a35a47;
+  background: #f6efe4; padding: 8px 10px; border-radius: 8px;
   flex-shrink: 0; min-width: 60px; text-align: center;
 }
 .material-info { flex: 1; min-width: 0; }
-.material-title { font-size: 15px; font-weight: 600; color: #333; margin-bottom: 4px; }
-.material-desc { font-size: 13px; color: #888; line-height: 1.4; }
-.material-teacher { font-size: 11px; color: #aaa; margin-top: 4px; }
-.material-go { font-size: 13px; color: #ffb74d; font-weight: 500; flex-shrink: 0; }
+.material-title { font-size: 15px; font-weight: 600; color: #1c2a22; margin-bottom: 4px; }
+.material-desc { font-size: 13px; color: #7c7268; line-height: 1.4; }
+.material-teacher { font-size: 11px; color: #9c9286; margin-top: 4px; }
+.material-go { font-size: 13px; color: #b86f5c; font-weight: 500; flex-shrink: 0; }
 
 /* 练习 */
 .quiz-tab { padding: 20px; overflow-y: auto; }
 .quiz-header { text-align: center; margin-bottom: 20px; }
-.quiz-header h3 { font-size: 20px; color: #333; margin-bottom: 8px; }
+.quiz-header h3 { font-size: 20px; color: #1c2a22; margin-bottom: 8px; }
 .quiz-btns { display: flex; gap: 10px; justify-content: center; }
-.quiz-reset-btn { background: #fff !important; color: #888 !important; border: 1px solid #ddd !important; }
-.quiz-reset-btn:hover { border-color: #bbb !important; color: #555 !important; }
-.quiz-hint { font-size: 13px; color: #888; margin-bottom: 12px; }
+.quiz-reset-btn { background: #fff !important; color: #7c7268 !important; border: 1px solid #d8cfc3 !important; }
+.quiz-reset-btn:hover { border-color: #c5bbad !important; color: #555 !important; }
+.quiz-hint { font-size: 13px; color: #7c7268; margin-bottom: 12px; }
 /* 上次暂存的闯关进度 */
 .quiz-saved-tip {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 16px;
   max-width: 680px; margin: 0 auto 20px; padding: 32px 28px;
-  background: #fff8e1; border: 1px solid #ffe0a3; border-radius: 16px;
+  background: #f6efe4; border: 1px solid #eadfd2; border-radius: 16px;
   font-size: 15px; color: #8a6d3b;
   min-height: 100px;
 }
@@ -2416,18 +2843,18 @@ onMounted(async () => {
 }
 .rate-illustration {
   width: 56px; height: 56px; margin: 0 auto 12px;
-  background: linear-gradient(135deg, #fff3e0, #ffe0b2); border-radius: 50%;
+  background: linear-gradient(135deg, #f6efe4, #f1e6db); border-radius: 50%;
   display: flex; align-items: center; justify-content: center;
   font-size: 26px;
 }
-.rate-title { font-size: 19px; color: #333; margin: 0 0 6px; font-weight: 600; }
-.rate-guide { font-size: 13px; color: #999; margin: 0 0 18px; }
+.rate-title { font-size: 19px; color: #1c2a22; margin: 0 0 6px; font-weight: 600; }
+.rate-guide { font-size: 13px; color: #8e8478; margin: 0 0 18px; }
 .rate-stars-bar {
   display: flex; align-items: center; justify-content: center; gap: 10px;
   margin-bottom: 8px;
 }
 .rate-extreme {
-  font-size: 12px; color: #bbb; font-weight: 500; white-space: nowrap;
+  font-size: 12px; color: #c5bbad; font-weight: 500; white-space: nowrap;
 }
 .rate-stars { display: flex; align-items: center; justify-content: center; gap: 6px; }
 .star-btn {
@@ -2436,47 +2863,47 @@ onMounted(async () => {
 }
 .star-btn.on { color: #ffb400; }
 .star-btn:hover { transform: scale(1.14); }
-.rate-star-text { font-size: 13px; font-weight: 600; color: #ff9800; margin: 4px 0 16px; min-height: 19px; }
+.rate-star-text { font-size: 13px; font-weight: 600; color: #a35a47; margin: 4px 0 16px; min-height: 19px; }
 .rate-tags { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-bottom: 20px; }
 .rate-tag {
-  font-size: 13px; color: #666; background: #f7f7f7; border: 1px solid #e8e8e8;
+  font-size: 13px; color: #5c4f47; background: #f7f7f7; border: 1px solid #e8e8e8;
   border-radius: 999px; padding: 7px 14px; cursor: pointer; transition: all .15s;
 }
-.rate-tag:hover { border-color: #ffd08a; color: #e08a00; background: #fff8ef; }
-.rate-tag.on { background: #fff3e0; border-color: #ffb74d; color: #e08a00; font-weight: 600; }
+.rate-tag:hover { border-color: #d9a18b; color: #e08a00; background: #fff8ef; }
+.rate-tag.on { background: #f6efe4; border-color: #b86f5c; color: #e08a00; font-weight: 600; }
 .rate-actions { display: flex; gap: 10px; justify-content: center; }
 .rate-actions .action-btn,
 .rate-actions .tool-btn { padding: 8px 22px; font-size: 14px; border-radius: 999px; }
 .quiz-list { display: flex; flex-direction: column; gap: 16px; max-width: 700px; margin: 0 auto; }
 .quiz-item {
-  background: #fafafa; border-radius: 12px; padding: 16px;
-  border: 2px solid #eee;
+  background: #faf6f0; border-radius: 12px; padding: 16px;
+  border: 2px solid #ece4d9;
 }
 .quiz-question { display: flex; gap: 8px; margin-bottom: 12px; }
 .q-num {
-  background: #ffb74d; color: white; padding: 2px 10px;
+  background: #b86f5c; color: white; padding: 2px 10px;
   border-radius: 10px; font-size: 12px; font-weight: 600; flex-shrink: 0;
 }
-.q-text { font-size: 15px; color: #333; line-height: 1.5; }
+.q-text { font-size: 15px; color: #1c2a22; line-height: 1.5; }
 .quiz-options { display: flex; flex-direction: column; gap: 8px; }
 .quiz-option {
   display: flex; align-items: center; gap: 10px; padding: 10px 14px;
-  border: 2px solid #eee; border-radius: 10px; cursor: pointer; transition: all 0.2s;
+  border: 2px solid #ece4d9; border-radius: 10px; cursor: pointer; transition: all 0.2s;
 }
-.quiz-option:hover { border-color: #ffb74d; background: #fff8e1; }
-.quiz-option.selected { border-color: #ffb74d; background: #fff3e0; }
-.quiz-option.correct { border-color: #4caf50; background: #e8f5e9; }
-.quiz-option.wrong { border-color: #f44336; background: #ffebee; }
+.quiz-option:hover { border-color: #b86f5c; background: #f6efe4; }
+.quiz-option.selected { border-color: #b86f5c; background: #f6efe4; }
+.quiz-option.correct { border-color: #6f927f; background: #eaf0ec; }
+.quiz-option.wrong { border-color: #b3402f; background: #f7ece8; }
 .quiz-option input { display: none; }
 .opt-letter {
-  width: 24px; height: 24px; border-radius: 50%; background: #e0e0e0;
-  color: #666; display: flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; border-radius: 50%; background: #e2d9cc;
+  color: #5c4f47; display: flex; align-items: center; justify-content: center;
   font-size: 12px; font-weight: 600; flex-shrink: 0;
 }
-.quiz-option.selected .opt-letter { background: #ffb74d; color: white; }
-.quiz-option.correct .opt-letter { background: #4caf50; color: white; }
-.quiz-option.wrong .opt-letter { background: #f44336; color: white; }
-.opt-text { font-size: 14px; color: #333; }
+.quiz-option.selected .opt-letter { background: #b86f5c; color: white; }
+.quiz-option.correct .opt-letter { background: #6f927f; color: white; }
+.quiz-option.wrong .opt-letter { background: #b3402f; color: white; }
+.opt-text { font-size: 14px; color: #1c2a22; }
 .quiz-explanation {
   margin-top: 10px; padding: 10px 14px; background: #e3f2fd;
   border-radius: 8px; font-size: 13px; color: #1565c0; line-height: 1.5;
@@ -2484,19 +2911,19 @@ onMounted(async () => {
 .expl-label { font-weight: 600; }
 .quiz-submit-area { text-align: center; padding: 12px; }
 .quiz-result {
-  text-align: center; padding: 20px; background: #fff3e0;
-  border-radius: 12px; border: 2px solid #ffb74d;
+  text-align: center; padding: 20px; background: #f6efe4;
+  border-radius: 12px; border: 2px solid #b86f5c;
 }
 .result-score { display: flex; align-items: baseline; justify-content: center; gap: 4px; }
-.score-num { font-size: 36px; font-weight: bold; color: #ff9800; }
-.score-unit { font-size: 16px; color: #ff9800; }
-.result-detail { font-size: 14px; color: #666; margin-top: 4px; }
+.score-num { font-size: 36px; font-weight: bold; color: #a35a47; }
+.score-unit { font-size: 16px; color: #a35a47; }
+.result-detail { font-size: 14px; color: #5c4f47; margin-top: 4px; }
 
 /* 闯关地图 */
 .quiz-game { display: flex; flex-direction: column; gap: 20px; max-width: 700px; margin: 0 auto; }
 .quiz-map {
   display: flex; align-items: center; justify-content: center;
-  padding: 20px 12px; background: linear-gradient(135deg, #fff8e1, #fff3e0);
+  padding: 20px 12px; background: linear-gradient(135deg, #f6efe4, #f6efe4);
   border-radius: 16px; gap: 0;
 }
 .map-node {
@@ -2507,31 +2934,31 @@ onMounted(async () => {
   width: 48px; height: 48px; border-radius: 50%;
   display: flex; align-items: center; justify-content: center;
   font-size: 16px; font-weight: bold; transition: all 0.3s;
-  background: #e0e0e0; color: #999; border: 3px solid #bdbdbd;
+  background: #e2d9cc; color: #8e8478; border: 3px solid #bdbdbd;
 }
 .map-node.current .node-icon {
-  background: #ffb74d; color: white; border-color: #ff9800;
-  box-shadow: 0 0 12px rgba(255, 152, 0, 0.5); animation: nodePulse 1.5s ease-in-out infinite;
+  background: #b86f5c; color: white; border-color: #a35a47;
+  box-shadow: 0 0 12px rgba(163, 90, 71, 0.5); animation: nodePulse 1.5s ease-in-out infinite;
 }
-.map-node.completed .node-icon { background: #4caf50; color: white; border-color: #388e3c; }
-.map-node.failed .node-icon { background: #f44336; color: white; border-color: #c62828; }
-.map-node.locked .node-icon { background: #eee; color: #ccc; border-color: #ddd; }
+.map-node.completed .node-icon { background: #6f927f; color: white; border-color: #388e3c; }
+.map-node.failed .node-icon { background: #b3402f; color: white; border-color: #c62828; }
+.map-node.locked .node-icon { background: #ece4d9; color: #c5bbad; border-color: #d8cfc3; }
 .map-node.treasure .node-icon {
   width: 56px; height: 56px; font-size: 14px;
-  background: linear-gradient(135deg, #ffd700, #ffa500); color: #fff;
-  border-color: #ff9800;
+  background: linear-gradient(135deg, #bf9746, #bf9746); color: #fff;
+  border-color: #a35a47;
 }
 .map-node.treasure.reached .node-icon {
-  animation: treasureBounce 0.6s ease-in-out; background: linear-gradient(135deg, #ffd700, #ff6f00);
+  animation: treasureBounce 0.6s ease-in-out; background: linear-gradient(135deg, #bf9746, #98523f);
 }
-.node-label { font-size: 11px; color: #888; }
-.map-node.current .node-label { color: #ff9800; font-weight: 600; }
-.map-node.completed .node-label { color: #4caf50; font-weight: 600; }
+.node-label { font-size: 11px; color: #7c7268; }
+.map-node.current .node-label { color: #a35a47; font-weight: 600; }
+.map-node.completed .node-label { color: #6f927f; font-weight: 600; }
 .map-connector {
-  width: 32px; height: 4px; background: #e0e0e0; border-radius: 2px;
+  width: 32px; height: 4px; background: #e2d9cc; border-radius: 2px;
   transition: background 0.3s; flex-shrink: 0;
 }
-.map-connector.active { background: #4caf50; }
+.map-connector.active { background: #6f927f; }
 .node-check, .node-cross { font-size: 14px; }
 .node-current { font-size: 18px; }
 
@@ -2543,23 +2970,23 @@ onMounted(async () => {
 }
 
 .quiz-current {
-  background: #fafafa; border-radius: 12px; padding: 20px;
-  border: 2px solid #ffe0b2;
+  background: #faf6f0; border-radius: 12px; padding: 20px;
+  border: 2px solid #f1e6db;
 }
 .quiz-feedback {
   display: flex; align-items: center; gap: 10px;
   padding: 12px 16px; border-radius: 10px; margin-top: 12px;
   animation: feedbackSlide 0.3s ease-out;
 }
-.quiz-feedback.correct { background: #e8f5e9; }
+.quiz-feedback.correct { background: #eaf0ec; }
 .quiz-feedback.correct .feedback-icon {
-  color: #4caf50; font-size: 20px; font-weight: bold;
+  color: #6f927f; font-size: 20px; font-weight: bold;
 }
-.quiz-feedback.wrong { background: #ffebee; }
+.quiz-feedback.wrong { background: #f7ece8; }
 .quiz-feedback.wrong .feedback-icon {
-  color: #f44336; font-size: 20px; font-weight: bold;
+  color: #b3402f; font-size: 20px; font-weight: bold;
 }
-.feedback-text { font-size: 14px; color: #333; }
+.feedback-text { font-size: 14px; color: #1c2a22; }
 @keyframes feedbackSlide { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: translateY(0); } }
 
 /* 闯关结果 */
@@ -2569,19 +2996,19 @@ onMounted(async () => {
 .treasure-open { margin-bottom: 20px; }
 .treasure-emoji {
   width: 80px; height: 80px; margin: 0 auto 8px;
-  background: linear-gradient(135deg, #ffd700, #ff6f00);
+  background: linear-gradient(135deg, #bf9746, #98523f);
   border-radius: 50%; display: flex; align-items: center; justify-content: center;
   font-size: 18px; font-weight: bold; color: white;
   animation: treasureBounce 0.8s ease-in-out;
 }
-.treasure-text { font-size: 16px; color: #ff9800; font-weight: 600; }
+.treasure-text { font-size: 16px; color: #a35a47; font-weight: 600; }
 .perfect-bonus {
   margin-top: 8px; padding: 6px 14px; display: inline-block;
-  background: linear-gradient(135deg, #ffd700, #ffa500); color: white;
+  background: linear-gradient(135deg, #bf9746, #bf9746); color: white;
   border-radius: 20px; font-size: 13px; font-weight: 600;
 }
 .reward-info {
-  margin-top: 8px; font-size: 15px; color: #4caf50; font-weight: 600;
+  margin-top: 8px; font-size: 15px; color: #6f927f; font-weight: 600;
 }
 
 /* 过渡动画 */
@@ -2592,7 +3019,7 @@ onMounted(async () => {
 .animation-tab { padding: 20px; overflow-y: auto; }
 .anim-result { max-width: 800px; margin: 0 auto; }
 .anim-result--video { max-width: 100%; width: 100%; margin: 0; }
-.anim-title { font-size: 18px; color: #333; text-align: center; margin-bottom: 12px; }
+.anim-title { font-size: 18px; color: #1c2a22; text-align: center; margin-bottom: 12px; }
 .video-embed-container {
   position: relative; width: 100%;
   aspect-ratio: 16 / 9; border-radius: 12px; overflow: hidden;
@@ -2609,7 +3036,7 @@ onMounted(async () => {
 }
 .algorithm-lesson-head {
   padding: 18px 22px; border-radius: 12px;
-  background: linear-gradient(135deg, #fff8e8, #fffdf8); border: 1px solid #ffe0a6;
+  background: linear-gradient(135deg, #f6efe4, #fbf7f1); border: 1px solid #eadfd2;
 }
 .algorithm-lesson-head--compact { flex-shrink: 0; margin-bottom: 12px; }
 .algorithm-lesson-head h3 { margin: 5px 0 5px; color: #7a5428; font-size: clamp(18px, 1.6vw, 22px); }
@@ -2619,7 +3046,7 @@ onMounted(async () => {
 }
 .algorithm-view-tag {
   display: inline-block; padding: 3px 9px; border-radius: 10px;
-  background: #ffb74d; color: #fff; font-size: 11px; font-weight: 600;
+  background: #b86f5c; color: #fff; font-size: 11px; font-weight: 600;
 }
 .algorithm-overview-grid {
   flex: 1; min-height: 0; display: grid;
@@ -2652,12 +3079,12 @@ onMounted(async () => {
   box-shadow: 0 3px 12px rgba(99, 72, 42, 0.06); transition: all 0.2s;
 }
 .algorithm-overview-card:hover {
-  border-color: #ffb74d; background: #fffdf8; transform: translateY(-2px);
+  border-color: #b86f5c; background: #fbf7f1; transform: translateY(-2px);
   box-shadow: 0 6px 18px rgba(99, 72, 42, 0.12);
 }
 .algorithm-overview-number { color: #c7b7a7; font-size: 12px; font-weight: 700; }
 .algorithm-overview-card h4 {
-  margin: 5px 0 10px; color: #4d443c; font-size: clamp(15px, 1.25vw, 18px);
+  margin: 5px 0 10px; color: #1c2a22; font-size: clamp(15px, 1.25vw, 18px);
   line-height: 1.35;
 }
 .algorithm-overview-card code {
@@ -2676,12 +3103,12 @@ onMounted(async () => {
   padding: 5px 11px; border: 1px solid #e7d7c5; border-radius: 14px;
   background: #fff; color: #a76a28; cursor: pointer; font-size: 12px;
 }
-.algorithm-back-btn:hover { background: #fff8e9; border-color: #ffb74d; }
+.algorithm-back-btn:hover { background: #f6efe4; border-color: #b86f5c; }
 .algorithm-detail-head {
   flex-shrink: 0; display: grid; grid-template-columns: minmax(230px, 0.8fr) minmax(0, 1.2fr);
   gap: 16px; align-items: center; padding: 14px 18px; margin-bottom: 10px;
-  border-radius: 12px; background: linear-gradient(135deg, #fff8e8, #fffdf8);
-  border: 1px solid #ffe0a6;
+  border-radius: 12px; background: linear-gradient(135deg, #f6efe4, #fbf7f1);
+  border: 1px solid #eadfd2;
 }
 .algorithm-detail-head h3 { margin: 6px 0 0; color: #5a4632; font-size: clamp(18px, 1.5vw, 22px); }
 .algorithm-detail-formula {
@@ -2707,15 +3134,15 @@ onMounted(async () => {
   min-width: 0; min-height: 0; padding: clamp(13px, 1.35vw, 18px);
   border: 1px solid #e8e4df; border-radius: 10px; background: #fff;
 }
-.algorithm-page-panel > strong { display: block; margin-bottom: 7px; color: #4d443c; font-size: 15px; }
+.algorithm-page-panel > strong { display: block; margin-bottom: 7px; color: #1c2a22; font-size: 15px; }
 .algorithm-page-panel p, .algorithm-page-panel li {
   margin: 0; color: #665f58; font-size: clamp(13px, 1.08vw, 15px); line-height: 1.65;
 }
 .algorithm-page-panel--foundation {
   flex-shrink: 0; padding: 11px 14px;
-  background: #f4f8ff; border-color: #dce7fa;
+  background: #f5f1ea; border-color: #e3e7e4;
 }
-.algorithm-page-panel--foundation > strong { color: #4f6f9f; }
+.algorithm-page-panel--foundation > strong { color: #3f708f; }
 .algorithm-page-columns--intro { flex: 1; }
 .algorithm-page-columns--intro .algorithm-page-panel { padding: 11px 14px; }
 .algorithm-page-columns--long-guide {
@@ -2726,7 +3153,7 @@ onMounted(async () => {
 }
 .algorithm-page-panel--formula-guide > strong { color: #6651a0; }
 .algorithm-page-panel--formula-guide p { line-height: 1.58; }
-.algorithm-page-panel--principle { background: #fffdf8; border-color: #eadfce; }
+.algorithm-page-panel--principle { background: #fbf7f1; border-color: #eadfce; }
 .algorithm-page-panel--principle > strong { color: #8a6338; }
 .algorithm-page-panel--steps { flex: 1; display: flex; flex-direction: column; justify-content: center; }
 .algorithm-page-panel--steps ol {
@@ -2741,30 +3168,30 @@ onMounted(async () => {
 .algorithm-page-panel--steps li > span {
   flex: 0 0 30px; width: 30px; height: 30px; display: flex;
   align-items: center; justify-content: center; border-radius: 50%;
-  background: #ffb74d; color: #fff; font-weight: 700;
+  background: #b86f5c; color: #fff; font-weight: 700;
 }
 .algorithm-page-columns--example { flex: 1; }
-.algorithm-page-panel--example { background: #fff8e9; border-color: #ffe0a7; }
+.algorithm-page-panel--example { background: #f6efe4; border-color: #eadfd2; }
 .algorithm-page-panel--note { background: #fff5f5; border-color: #f3d4d4; }
 .algorithm-page-panel--note > strong { color: #a14f4f; }
-.algorithm-page-panel--goals { flex-shrink: 0; background: #f7fbf3; border-color: #dbead2; }
+.algorithm-page-panel--goals { flex-shrink: 0; background: #f4f3ec; border-color: #e3ebe3; }
 .algorithm-page-panel--goals ul {
   display: flex; flex-wrap: wrap; gap: 5px 24px; margin: 0; padding-left: 20px;
 }
 .algorithm-page-panel--application-lead {
   flex-shrink: 0; padding-top: 12px; padding-bottom: 12px;
-  background: #f4f8ff; border-color: #dce7fa;
+  background: #f5f1ea; border-color: #e3e7e4;
 }
-.algorithm-page-panel--application-lead > strong { color: #4f6f9f; }
+.algorithm-page-panel--application-lead > strong { color: #3f708f; }
 .algorithm-page-columns--application { flex: 1; }
-.algorithm-page-panel--application-steps { background: #fff8e9; border-color: #ffe0a7; }
+.algorithm-page-panel--application-steps { background: #f6efe4; border-color: #eadfd2; }
 .algorithm-page-panel--application-steps,
 .algorithm-page-panel--application-decision { padding: 11px 14px; }
 .algorithm-page-panel--application-steps ol {
   display: grid; gap: 2px; margin: 0; padding-left: 22px;
 }
 .algorithm-page-panel--application-steps li { padding-left: 2px; line-height: 1.55; }
-.algorithm-page-panel--application-decision { background: #f7fbf3; border-color: #dbead2; }
+.algorithm-page-panel--application-decision { background: #f4f3ec; border-color: #e3ebe3; }
 .algorithm-page-panel--application-decision > strong { color: #5f7f4b; }
 @media (max-width: 1000px) {
   .algorithm-overview-grid--five { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -2782,7 +3209,7 @@ onMounted(async () => {
   width: 100%; margin: 0 auto; flex: 1; min-height: 0;
   display: flex; flex-direction: column;
 }
-.book-title { font-size: 18px; color: #333; text-align: center; margin-bottom: 16px; }
+.book-title { font-size: 18px; color: #1c2a22; text-align: center; margin-bottom: 16px; }
 .book-page-display {
   flex: 1; min-height: 0;
   background: #fffde7; border-radius: 16px; padding: 16px 22px 18px;
@@ -2808,7 +3235,7 @@ onMounted(async () => {
   object-fit: contain; flex-shrink: 1;
 }
 .book-text {
-  font-size: 15px; color: #333; line-height: 1.6;
+  font-size: 15px; color: #1c2a22; line-height: 1.6;
   padding: 0 12px; flex-shrink: 0;
 }
 .book-nav {
@@ -2816,12 +3243,12 @@ onMounted(async () => {
   gap: 16px; margin-top: 12px; flex-shrink: 0;
 }
 .nav-btn {
-  padding: 8px 20px; background: #ffb74d; color: white; border: none;
+  padding: 8px 20px; background: #b86f5c; color: white; border: none;
   border-radius: 16px; cursor: pointer; font-size: 14px; transition: all 0.2s;
 }
-.nav-btn:hover { background: #ff9800; }
-.nav-btn:disabled { background: #ddd; cursor: not-allowed; }
-.page-info { font-size: 14px; color: #666; font-weight: 500; }
+.nav-btn:hover { background: #a35a47; }
+.nav-btn:disabled { background: #d8cfc3; cursor: not-allowed; }
+.page-info { font-size: 14px; color: #5c4f47; font-weight: 500; }
 /* 绘本左右布局 */
 .book-layout {
   flex: 1; min-height: 0;
@@ -2837,46 +3264,47 @@ onMounted(async () => {
   max-height: 100%; min-height: 0;
   display: flex; flex-direction: column;
 }
-.fav-panel-title { font-size: 15px; font-weight: 600; color: #333; margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid #f0e6d2; flex-shrink: 0; }
+.fav-panel-title { font-size: 15px; font-weight: 600; color: #1c2a22; margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid #f0e6d2; flex-shrink: 0; }
 .fav-book-list { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; flex: 1; }
 .fav-book-item {
   display: flex; gap: 8px; align-items: flex-start; cursor: pointer;
   padding: 9px 10px; background: #faf7ef; border-radius: 8px; transition: all 0.2s;
 }
-.fav-book-item:hover { background: #fff3e0; }
-.fav-book-star { color: #ffb300; font-size: 13px; line-height: 1.5; }
+.fav-book-item:hover { background: #f6efe4; }
+.fav-book-star { color: #bf9746; font-size: 13px; line-height: 1.5; }
 .fav-book-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.fav-book-title { font-size: 13px; font-weight: 500; color: #333; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fav-book-topic { font-size: 11px; color: #999; }
-.fav-panel-empty { font-size: 12px; color: #bbb; text-align: center; padding: 24px 0; line-height: 1.8; }
+.fav-book-title { font-size: 13px; font-weight: 500; color: #1c2a22; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fav-book-topic { font-size: 11px; color: #8e8478; }
+.fav-panel-empty { font-size: 12px; color: #c5bbad; text-align: center; padding: 24px 0; line-height: 1.8; }
 .book-head-row { display: flex; align-items: center; justify-content: center; gap: 14px; margin-bottom: 14px; flex-shrink: 0; }
 .book-head-row .book-title { margin-bottom: 0; }
 .book-fav-main {
   display: inline-flex; align-items: center; gap: 4px;
-  padding: 6px 16px; border: 1.5px solid #ffb300; background: white; color: #ff8f00;
+  padding: 6px 16px; border: 1.5px solid #bf9746; background: white; color: #ff8f00;
   border-radius: 16px; font-size: 13px; cursor: pointer; transition: all 0.2s; flex-shrink: 0;
 }
-.book-fav-main:hover { background: #fff8e1; }
+.book-fav-main:hover { background: #f6efe4; }
 .book-fav-main:disabled { opacity: 0.5; cursor: not-allowed; }
-.book-fav-main.active { background: #ffb300; color: white; border-color: #ffb300; }
+.book-fav-main.active { background: #bf9746; color: white; border-color: #bf9746; }
 
 /* 学习路径 */
 .path-tab { padding: 20px; overflow-y: auto; }
 .path-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
-.path-header h3 { font-size: 20px; color: #333; }
-.path-sub { margin: 6px 0 0; font-size: 12px; color: #999; }
-.path-content { max-width: 980px; margin: 0 auto; }
+.path-header h3 { font-size: 20px; color: #1c2a22; }
+.path-sub { margin: 6px 0 0; font-size: 12px; color: #8e8478; }
+/* 左栏腾出的宽度给到路径内容：6 张概览卡在宽屏一排放得下 */
+.path-content { width: 100%; max-width: 1320px; margin: 0 auto; }
 .path-info {
-  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: 12px; margin-bottom: 16px;
 }
 .info-card {
   display: flex; flex-direction: column; gap: 4px;
-  padding: 14px; background: #f5f5f5; border-radius: 10px; text-align: center;
+  padding: 14px; background: #f2ece3; border-radius: 10px; text-align: center;
 }
-.info-label { font-size: 12px; color: #888; }
-.info-value { font-size: 16px; font-weight: 600; color: #333; }
-.info-extra { font-size: 11px; color: #aaa; line-height: 1.5; }
+.info-label { font-size: 12px; color: #7c7268; }
+.info-value { font-size: 16px; font-weight: 600; color: #1c2a22; }
+.info-extra { font-size: 11px; color: #9c9286; line-height: 1.5; }
 
 /* 总体进度条 */
 .path-overall {
@@ -2888,14 +3316,14 @@ onMounted(async () => {
   display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
 }
 .overall-label { font-size: 13px; font-weight: 600; color: #b8860b; }
-.overall-value { font-size: 13px; font-weight: 600; color: #333; }
+.overall-value { font-size: 13px; font-weight: 600; color: #1c2a22; }
 .overall-bar {
   height: 10px; margin: 10px 0 8px; border-radius: 10px;
   background: #ffeccb; overflow: hidden;
 }
 .overall-bar span {
   display: block; height: 100%; border-radius: 10px; transition: width .4s ease;
-  background: linear-gradient(90deg, #ffd08a, #ffa726);
+  background: linear-gradient(90deg, #d9a18b, #bf9746);
 }
 .overall-hint { margin: 0; font-size: 11px; color: #b3924f; line-height: 1.6; }
 
@@ -2903,75 +3331,75 @@ onMounted(async () => {
 .path-focus {
   display: flex; align-items: center; justify-content: space-between; gap: 14px;
   padding: 14px 18px; margin-bottom: 16px; cursor: pointer; transition: all 0.2s;
-  background: #fff8e1; border: 1px solid #ffe0a3; border-radius: 12px;
+  background: #f6efe4; border: 1px solid #eadfd2; border-radius: 12px;
 }
-.path-focus:hover { border-color: #ffb74d; background: #fff3d2; }
+.path-focus:hover { border-color: #b86f5c; background: #fff3d2; }
 .focus-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .focus-label { font-size: 11px; font-weight: 600; color: #c58f19; }
-.focus-topic { font-size: 16px; font-weight: 600; color: #333; }
-.focus-meta { font-size: 12px; color: #999; }
+.focus-topic { font-size: 16px; font-weight: 600; color: #1c2a22; }
+.focus-meta { font-size: 12px; color: #8e8478; }
 .focus-reason {
   margin-top: 2px; font-size: 12px; color: #c58f19; line-height: 1.6;
 }
 .focus-btn {
   flex-shrink: 0; padding: 8px 18px; border: none; border-radius: 16px;
-  background: #ffb74d; color: #fff; font-size: 13px; cursor: pointer;
+  background: #b86f5c; color: #fff; font-size: 13px; cursor: pointer;
 }
-.focus-btn:hover { background: #ffa726; }
+.focus-btn:hover { background: #bf9746; }
 
 /* 分区容器 */
 .path-section {
   padding: 16px 18px; margin-bottom: 16px;
-  background: #fff; border: 1px solid #f0f0f0; border-radius: 12px;
+  background: #fff; border: 1px solid #efe7dc; border-radius: 12px;
 }
 .section-head {
   display: flex; align-items: baseline; justify-content: space-between;
   gap: 12px; margin-bottom: 14px;
 }
-.section-head h4 { font-size: 15px; color: #333; margin: 0; }
-.section-hint { font-size: 11px; color: #aaa; }
-.path-empty-line { margin: 0; font-size: 12px; color: #aaa; }
+.section-head h4 { font-size: 15px; color: #1c2a22; margin: 0; }
+.section-hint { font-size: 11px; color: #9c9286; }
+.path-empty-line { margin: 0; font-size: 12px; color: #9c9286; }
 .path-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 
 /* 学习路线图 */
 .roadmap { display: flex; flex-direction: column; gap: 10px; }
 .road-node {
   display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; cursor: pointer;
-  border: 1px solid #eee; border-radius: 10px; transition: all 0.2s;
+  border: 1px solid #ece4d9; border-radius: 10px; transition: all 0.2s;
 }
-.road-node:hover { border-color: #ffb74d; background: #fffdf7; }
+.road-node:hover { border-color: #b86f5c; background: #fbf7f1; }
 .road-node.mastered { background: #f2faf3; border-color: #d7ecd9; }
 .road-node.learning { background: #fff8ec; border-color: #ffe3b8; }
-.road-node.todo { background: #fafafa; }
+.road-node.todo { background: #faf6f0; }
 .node-index {
   width: 30px; height: 30px; flex-shrink: 0; border-radius: 50%;
   display: flex; align-items: center; justify-content: center;
-  font-size: 12px; font-weight: 600; background: #eee; color: #999;
+  font-size: 12px; font-weight: 600; background: #ece4d9; color: #8e8478;
 }
-.road-node.mastered .node-index { background: #4caf50; color: #fff; }
-.road-node.learning .node-index { background: #ffb74d; color: #fff; }
+.road-node.mastered .node-index { background: #6f927f; color: #fff; }
+.road-node.learning .node-index { background: #b86f5c; color: #fff; }
 .node-body { flex: 1; min-width: 0; }
 .node-title-row { display: flex; align-items: center; gap: 10px; }
-.node-title { font-size: 14px; font-weight: 600; color: #333; }
+.node-title { font-size: 14px; font-weight: 600; color: #1c2a22; }
 .node-status { font-size: 11px; padding: 2px 8px; border-radius: 8px; flex-shrink: 0; }
-.node-status.mastered { background: #e8f5e9; color: #4caf50; }
-.node-status.learning { background: #fff3e0; color: #ff9800; }
-.node-status.todo { background: #f0f0f0; color: #999; }
+.node-status.mastered { background: #eaf0ec; color: #6f927f; }
+.node-status.learning { background: #f6efe4; color: #a35a47; }
+.node-status.todo { background: #efe7dc; color: #8e8478; }
 .node-meta {
   display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
-  margin-top: 6px; font-size: 11px; color: #999;
+  margin-top: 6px; font-size: 11px; color: #8e8478;
 }
 .node-cat { color: #7e8ba3; }
 .node-diff { padding: 1px 7px; border-radius: 7px; }
-.node-diff.easy { background: #e8f5e9; color: #4caf50; }
-.node-diff.medium { background: #fff3e0; color: #ff9800; }
-.node-diff.hard { background: #ffebee; color: #f44336; }
-.node-time { margin-left: auto; color: #bbb; }
+.node-diff.easy { background: #eaf0ec; color: #6f927f; }
+.node-diff.medium { background: #f6efe4; color: #a35a47; }
+.node-diff.hard { background: #f7ece8; color: #b3402f; }
+.node-time { margin-left: auto; color: #c5bbad; }
 
 /* 自评偏难标记 */
 .node-hard-tag {
   flex-shrink: 0; padding: 2px 8px; border-radius: 8px; font-size: 11px;
-  background: #ffebee; color: #e57373; font-weight: 600;
+  background: #f7ece8; color: #c07a6c; font-weight: 600;
 }
 /* 单课进度条 + 掌握提示 */
 .node-progress {
@@ -2979,96 +3407,96 @@ onMounted(async () => {
 }
 .node-bar {
   width: 90px; height: 6px; flex-shrink: 0; border-radius: 6px;
-  background: #f0f0f0; overflow: hidden;
+  background: #efe7dc; overflow: hidden;
 }
 .node-bar span {
   display: block; height: 100%; border-radius: 6px; transition: width .4s ease;
-  background: linear-gradient(90deg, #ffd08a, #ffb74d);
+  background: linear-gradient(90deg, #d9a18b, #b86f5c);
 }
-.road-node.mastered .node-bar span { background: linear-gradient(90deg, #a5d6a7, #4caf50); }
-.node-hint { font-size: 11px; color: #aaa; line-height: 1.5; }
+.road-node.mastered .node-bar span { background: linear-gradient(90deg, #a5d6a7, #6f927f); }
+.node-hint { font-size: 11px; color: #9c9286; line-height: 1.5; }
 .node-action {
   flex-shrink: 0; align-self: center; padding: 5px 12px; border-radius: 14px;
-  font-size: 12px; color: #e08a00; background: #fff3e0; border: 1px solid #ffe0b2;
+  font-size: 12px; color: #e08a00; background: #f6efe4; border: 1px solid #f1e6db;
 }
-.road-node:hover .node-action { background: #ffe0b2; }
+.road-node:hover .node-action { background: #f1e6db; }
 
 /* 学习方式分布 */
 .type-list { display: flex; flex-direction: column; gap: 10px; }
-.type-row { display: flex; align-items: center; gap: 10px; font-size: 12px; color: #666; }
+.type-row { display: flex; align-items: center; gap: 10px; font-size: 12px; color: #5c4f47; }
 .type-name { width: 68px; flex-shrink: 0; }
-.type-bar { flex: 1; height: 8px; background: #f0f0f0; border-radius: 8px; overflow: hidden; }
+.type-bar { flex: 1; height: 8px; background: #efe7dc; border-radius: 8px; overflow: hidden; }
 .type-bar span {
   display: block; height: 100%; border-radius: 8px;
-  background: linear-gradient(90deg, #ffd08a, #ffb74d);
+  background: linear-gradient(90deg, #d9a18b, #b86f5c);
 }
-.type-count { width: 48px; flex-shrink: 0; text-align: right; color: #999; }
-.type-extra { display: flex; gap: 16px; margin-top: 12px; font-size: 11px; color: #aaa; }
+.type-count { width: 48px; flex-shrink: 0; text-align: right; color: #8e8478; }
+.type-extra { display: flex; gap: 16px; margin-top: 12px; font-size: 11px; color: #9c9286; }
 
 /* 需要复习 */
 .weak-list { display: flex; flex-direction: column; }
 .weak-item {
   display: flex; align-items: center; gap: 10px; padding: 9px 0;
-  border-bottom: 1px dashed #f0f0f0; font-size: 12px; color: #666;
+  border-bottom: 1px dashed #efe7dc; font-size: 12px; color: #5c4f47;
 }
 .weak-item:last-child { border-bottom: none; }
-.weak-topic { flex: 1; min-width: 0; color: #333; }
-.weak-score { font-weight: 600; color: #ff9800; }
+.weak-topic { flex: 1; min-width: 0; color: #1c2a22; }
+.weak-score { font-weight: 600; color: #a35a47; }
 .weak-rated {
   flex-shrink: 0; padding: 1px 8px; border-radius: 8px;
-  font-size: 11px; font-weight: 600; background: #ffebee; color: #e57373;
+  font-size: 11px; font-weight: 600; background: #f7ece8; color: #c07a6c;
 }
-.weak-time { flex-shrink: 0; font-size: 11px; color: #bbb; }
+.weak-time { flex-shrink: 0; font-size: 11px; color: #c5bbad; }
 
 /* 最近学习动态 */
 .activity-list { display: flex; flex-direction: column; }
 .activity-item {
   display: flex; align-items: center; gap: 10px; padding: 9px 0;
-  border-bottom: 1px dashed #f0f0f0; font-size: 12px; color: #666;
+  border-bottom: 1px dashed #efe7dc; font-size: 12px; color: #5c4f47;
 }
 .activity-item:last-child { border-bottom: none; }
 .act-type {
   flex-shrink: 0; padding: 2px 8px; border-radius: 8px;
   font-size: 11px; background: #f0f4ff; color: #6b7fd0;
 }
-.act-type.quiz { background: #fff3e0; color: #ff9800; }
-.act-type.book { background: #e8f5e9; color: #4caf50; }
+.act-type.quiz { background: #f6efe4; color: #a35a47; }
+.act-type.book { background: #eaf0ec; color: #6f927f; }
 .act-type.animation { background: #e9f4fb; color: #4aa3d0; }
 .act-type.programming { background: #f3e9ff; color: #8e6fd0; }
-.act-topic { flex: 1; min-width: 0; color: #333; }
-.act-score { font-weight: 600; color: #ff9800; }
-.act-time { flex-shrink: 0; font-size: 11px; color: #bbb; }
+.act-topic { flex: 1; min-width: 0; color: #1c2a22; }
+.act-score { font-weight: 600; color: #a35a47; }
+.act-time { flex-shrink: 0; font-size: 11px; color: #c5bbad; }
 
 /* 已掌握知识点 */
 .topic-tags { display: flex; flex-wrap: wrap; gap: 8px; }
 .learned-tag {
-  padding: 6px 14px; background: #e8f5e9; color: #4caf50;
+  padding: 6px 14px; background: #eaf0ec; color: #6f927f;
   border-radius: 16px; font-size: 13px; font-weight: 500;
 }
 
 /* AI 推荐卡片 */
 .suggestion-card {
-  padding: 16px; background: #f5f5f5; border-radius: 12px;
+  padding: 16px; background: #f2ece3; border-radius: 12px;
   margin-bottom: 12px; cursor: pointer; transition: all 0.2s;
   border: 2px solid transparent;
 }
 .suggestion-card:last-child { margin-bottom: 0; }
-.suggestion-card:hover { border-color: #ffb74d; background: #fff8e1; }
+.suggestion-card:hover { border-color: #b86f5c; background: #f6efe4; }
 .sug-header { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 .sug-num {
-  width: 24px; height: 24px; border-radius: 50%; background: #ffb74d;
+  width: 24px; height: 24px; border-radius: 50%; background: #b86f5c;
   color: white; display: flex; align-items: center; justify-content: center;
   font-size: 12px; font-weight: 600;
 }
-.sug-topic { font-size: 15px; font-weight: 600; color: #333; flex: 1; }
+.sug-topic { font-size: 15px; font-weight: 600; color: #1c2a22; flex: 1; }
 .sug-difficulty {
   font-size: 11px; padding: 2px 8px; border-radius: 8px; font-weight: 500;
 }
-.sug-difficulty.easy { background: #e8f5e9; color: #4caf50; }
-.sug-difficulty.medium { background: #fff3e0; color: #ff9800; }
-.sug-difficulty.hard { background: #ffebee; color: #f44336; }
-.sug-reason { font-size: 13px; color: #666; line-height: 1.5; }
-.sug-hint { font-size: 12px; color: #ffb74d; font-weight: 500; }
+.sug-difficulty.easy { background: #eaf0ec; color: #6f927f; }
+.sug-difficulty.medium { background: #f6efe4; color: #a35a47; }
+.sug-difficulty.hard { background: #f7ece8; color: #b3402f; }
+.sug-reason { font-size: 13px; color: #5c4f47; line-height: 1.5; }
+.sug-hint { font-size: 12px; color: #b86f5c; font-weight: 500; }
 
 @media (max-width: 900px) {
   .path-info { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -3077,20 +3505,20 @@ onMounted(async () => {
 }
 
 /* 滚动条 */
-.course-list::-webkit-scrollbar,
+.picker-body::-webkit-scrollbar,
 .chat-messages::-webkit-scrollbar,
 .quiz-tab::-webkit-scrollbar,
 .animation-tab::-webkit-scrollbar,
 .book-tab::-webkit-scrollbar,
 .materials-tab::-webkit-scrollbar,
 .path-tab::-webkit-scrollbar { width: 6px; }
-.course-list::-webkit-scrollbar-thumb,
+.picker-body::-webkit-scrollbar-thumb,
 .chat-messages::-webkit-scrollbar-thumb,
 .quiz-tab::-webkit-scrollbar-thumb,
 .animation-tab::-webkit-scrollbar-thumb,
 .book-tab::-webkit-scrollbar-thumb,
 .materials-tab::-webkit-scrollbar-thumb,
-.path-tab::-webkit-scrollbar-thumb { background: #ddd; border-radius: 3px; }
+.path-tab::-webkit-scrollbar-thumb { background: #d8cfc3; border-radius: 3px; }
 </style>
 
 <style scoped src="../../styles/lesson-pagination.css"></style>
@@ -3113,7 +3541,7 @@ onMounted(async () => {
 .algorithm-overview-grid--five .algorithm-overview-card code,
 .algorithm-overview-grid--project .algorithm-overview-card code {
   font-size: clamp(17px, 1.35vw, 23px); line-height: 1.65;
-  padding: 14px; background: #f7f5fb; color: #493d65;
+  padding: 14px; background: #f6f2ec; color: #2f5468;
 }
 .algorithm-open-hint { font-size: 13px; color: #926523; margin-top: 10px; }
 .algorithm-detail-toolbar { margin-bottom: 10px; font-size: 13px; color: #746859; }
@@ -3127,7 +3555,7 @@ onMounted(async () => {
 .algorithm-page-panel > strong { font-size: 17px; margin-bottom: 8px; }
 .algorithm-page-panel p, .algorithm-page-panel li { font-size: 16px; line-height: 1.65; color: #4f535a; }
 .algorithm-page-panel--steps li { padding: 12px; gap: 10px; }
-.algorithm-page-panel--steps li > span { color: #694515; background: #ffce73; }
+.algorithm-page-panel--steps li > span { color: #7a5230; background: #ffce73; }
 .algorithm-page-panel--goals { padding: 10px 14px; }
 @media (max-height: 800px) {
   .algorithm-lesson-head p { display: none; }
@@ -3141,4 +3569,353 @@ onMounted(async () => {
   .algorithm-overview-grid--five { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(3, minmax(0, 1fr)); }
   .algorithm-overview-card h4 { font-size: 16px; }
 }
+
+/* ===== 统一柔和毛玻璃外观 ===== */
+.top-bar, .content-area, .explore-rail {
+  background: var(--stu-card, rgba(255, 252, 246, 0.66));
+  border: 1px solid var(--stu-card-line, rgba(255, 255, 255, 0.88));
+  border-radius: 20px;
+  box-shadow: var(--stu-shadow, 0 34px 64px -46px rgba(60, 45, 32, 0.36)),
+    inset 0 1px 0 var(--stu-card-highlight, rgba(255, 255, 255, 0.95));
+  backdrop-filter: blur(24px) saturate(150%);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+}
+
+/* ===== 顶部栏里的「我的问题」：左栏腾空后成为探究的起点 ===== */
+.my-question {
+  flex: 1 1 320px;
+  max-width: 680px;
+  margin-left: auto;
+  min-width: 0;
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 6px 5px 12px;
+  border-radius: 999px;
+  background: linear-gradient(160deg, rgba(184, 111, 92, 0.13), rgba(191, 151, 70, 0.07));
+  border: 1px solid rgba(184, 111, 92, 0.2);
+}
+.my-question-head {
+  display: flex; align-items: center; gap: 6px; flex-shrink: 0;
+  font-size: 12px; font-weight: 700; color: var(--stu-accent-deep, #98523f);
+  letter-spacing: 0.3px;
+}
+.my-question-head em {
+  font-style: normal; font-size: 10.5px; font-weight: 700;
+  background: rgba(184, 111, 92, 0.18); color: var(--stu-accent-deep, #98523f);
+  border-radius: 999px; padding: 1px 7px;
+}
+.my-question-latest {
+  flex: 0 1 200px; min-width: 0;
+  border: none; background: rgba(255, 255, 255, 0.65);
+  border-radius: 999px; padding: 5px 10px;
+  font-family: inherit; font-size: 11.5px; color: var(--stu-ink, #1c2a22);
+  text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  cursor: pointer; transition: color 0.2s, background 0.2s;
+}
+.my-question-latest:hover { color: var(--stu-accent-deep, #98523f); background: #fff; }
+.my-question input {
+  flex: 1; min-width: 90px;
+  border: 1px solid var(--stu-card-line, rgba(255, 255, 255, 0.88));
+  background: rgba(255, 255, 255, 0.72);
+  border-radius: 999px; padding: 6px 12px; font-size: 12.5px; color: var(--stu-ink, #1c2a22);
+  outline: none; transition: border-color 0.2s;
+}
+.my-question input:focus { border-color: rgba(184, 111, 92, 0.5); }
+.my-question-send {
+  flex-shrink: 0; border: none; cursor: pointer;
+  background: var(--stu-accent, #b86f5c); color: #fff;
+  font-size: 12.5px; font-weight: 600; padding: 6px 14px; border-radius: 999px;
+  transition: background 0.2s, opacity 0.2s;
+}
+.my-question-send:hover:not(:disabled) { background: var(--stu-accent-deep, #98523f); }
+.my-question-send:disabled { opacity: 0.45; cursor: not-allowed; }
+.my-question-all {
+  flex-shrink: 0; font-size: 11.5px; font-weight: 600; text-decoration: none;
+  color: var(--stu-accent-deep, #98523f); padding: 4px 6px; border-radius: 999px;
+}
+.my-question-all:hover { background: rgba(184, 111, 92, 0.16); }
+
+/* 对话里的验证出口 */
+.understand-btn { color: #8e6247; }
+.understand-btn:hover { color: #fff; background: #b86f5c; border-color: #b86f5c; }
+
+/* ===== 验证小测弹层 ===== */
+.verify-mask {
+  position: fixed; inset: 0; z-index: 2000; display: flex; align-items: center; justify-content: center;
+  padding: 24px; background: rgba(28, 42, 34, 0.38); backdrop-filter: blur(4px);
+}
+.verify-box {
+  width: min(600px, 92vw); max-height: 86vh; overflow-y: auto;
+  padding: 22px 24px; display: flex; flex-direction: column; gap: 12px;
+  background: rgba(255, 252, 246, 0.97); border: 1px solid var(--stu-card-line, rgba(255,255,255,0.88));
+  border-radius: 22px; box-shadow: 0 40px 80px -46px rgba(28, 42, 34, 0.5);
+}
+.verify-head { display: flex; align-items: center; justify-content: space-between; }
+.verify-head h3 { margin: 0; font-size: 16px; font-weight: 700; color: var(--stu-ink, #1c2a22); }
+.verify-close {
+  border: none; background: transparent; font-family: inherit; font-size: 12.5px;
+  color: var(--stu-ink-mute, rgba(28,42,34,0.44)); cursor: pointer;
+}
+.verify-question {
+  margin: 0; padding: 9px 12px; border-radius: 10px; font-size: 13px;
+  color: var(--stu-ink-soft, rgba(28,42,34,0.64)); background: rgba(184, 111, 92, 0.08);
+}
+.verify-tip { margin: 0; font-size: 12.5px; color: var(--stu-ink-mute, rgba(28,42,34,0.44)); }
+.verify-tip.is-error { color: #b3402f; }
+.verify-item { display: flex; flex-direction: column; gap: 7px; }
+.verify-ask { margin: 0; font-size: 13.5px; font-weight: 600; line-height: 1.6; color: var(--stu-ink, #1c2a22); }
+.verify-opt {
+  text-align: left; padding: 9px 12px; font-family: inherit; font-size: 13px; cursor: pointer;
+  color: var(--stu-ink, #1c2a22); background: rgba(255, 255, 255, 0.7);
+  border: 1px solid var(--stu-line-strong, rgba(28,42,34,0.16)); border-radius: 11px;
+  transition: all 0.18s ease;
+}
+.verify-opt:hover { border-color: rgba(184, 111, 92, 0.45); }
+.verify-opt.picked {
+  border-color: var(--stu-accent, #b86f5c); background: var(--stu-accent-soft, rgba(184,111,92,0.14));
+  color: var(--stu-accent-deep, #98523f); font-weight: 600;
+}
+.verify-result { display: flex; flex-direction: column; gap: 10px; }
+.verify-score { margin: 0; font-size: 14px; color: var(--stu-ink, #1c2a22); }
+.verify-score strong { font-size: 26px; margin-right: 4px; color: var(--stu-accent-deep, #98523f); }
+.verify-score span { font-size: 12px; color: var(--stu-ink-mute, rgba(28,42,34,0.44)); }
+.verify-detail { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.verify-detail li { font-size: 12.5px; line-height: 1.6; color: var(--stu-ink-soft, rgba(28,42,34,0.64)); }
+.verify-detail .ok { margin-right: 6px; font-weight: 700; color: #4f7a52; }
+.verify-detail .no { margin-right: 6px; font-weight: 700; color: #b3402f; }
+.verify-detail em { display: block; font-style: normal; font-size: 11.5px; color: var(--stu-ink-mute, rgba(28,42,34,0.44)); }
+.verify-note { margin: 0; font-size: 12.5px; line-height: 1.6; color: var(--stu-ink-soft, rgba(28,42,34,0.64)); }
+.verify-foot { display: flex; justify-content: flex-end; }
+.verify-submit {
+  height: 36px; padding: 0 20px; border: none; border-radius: 999px; cursor: pointer;
+  background: var(--stu-ink, #1c2a22); color: #f7f1e7; font-family: inherit; font-size: 13px; font-weight: 600;
+}
+.verify-submit:disabled { opacity: 0.45; cursor: not-allowed; }
+
+@media (max-width: 1200px) {
+  /* 窄屏优先保证「我的问题」的输入框，上次提问先让位 */
+  .my-question-latest { display: none; }
+}
+
+/* ===== 标签栏：按探究环节分组 ===== */
+.tab-bar { flex-wrap: wrap; align-items: center; row-gap: 6px; padding: 8px 10px; }
+.tab-bar .tab-btn { padding: 7px 11px; font-size: 13.5px; gap: 0; }
+.tab-bar .tab-icon { display: none; }
+.tab-group-label {
+  font-size: 11px; font-weight: 700; letter-spacing: 0.6px;
+  color: var(--stu-ink-mute, rgba(28, 42, 34, 0.44));
+  padding: 0 2px 0 10px; position: relative;
+}
+.tab-group-label:not(:first-child)::before {
+  content: ''; position: absolute; left: 0; top: 50%; transform: translateY(-50%);
+  width: 1px; height: 14px; background: var(--stu-line-strong, rgba(28, 42, 34, 0.16));
+}
+
+/* ===== 右栏：探究工作台 ===== */
+.explore-rail {
+  width: 264px; flex-shrink: 0;
+  padding: 16px; position: relative;
+  display: flex; flex-direction: column; min-height: 0;
+}
+.explore-rail.is-collapsed { width: 8px; padding: 0; }
+.rail-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.explore-rail.is-collapsed .rail-top { margin: 0; }
+.rail-heading { margin: 0; font-size: 15px; font-weight: 700; color: var(--stu-ink, #1c2a22); }
+.rail-toggle {
+  position: absolute; right: -12px; top: 14px; z-index: 5;
+  width: 24px; height: 24px; border-radius: 50%;
+  border: 1px solid var(--stu-card-line, rgba(255, 255, 255, 0.88));
+  background: rgba(255, 255, 255, 0.9); color: var(--stu-accent-deep, #98523f);
+  font-size: 12px; cursor: pointer; display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 4px 12px -6px rgba(60, 45, 32, 0.4);
+}
+.explore-rail.is-collapsed .rail-toggle { right: -18px; top: 50%; transform: translateY(-50%); }
+.rail-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+.rail-block { display: flex; flex-direction: column; gap: 8px; }
+.rail-label {
+  margin: 0; font-size: 11px; font-weight: 700; letter-spacing: 0.6px;
+  color: var(--stu-ink-mute, rgba(28, 42, 34, 0.44));
+}
+.rail-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.rail-steps li {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 7px 9px; border-radius: 11px;
+  background: rgba(255, 255, 255, 0.42);
+  border: 1px dashed var(--stu-line-strong, rgba(28, 42, 34, 0.16));
+}
+.rail-steps li.done {
+  background: linear-gradient(160deg, rgba(184, 111, 92, 0.15), rgba(191, 151, 70, 0.08));
+  border: 1px solid rgba(184, 111, 92, 0.26);
+}
+.rail-dot {
+  flex-shrink: 0; width: 20px; height: 20px; border-radius: 50%; font-style: normal;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 700;
+  background: rgba(28, 42, 34, 0.06); color: var(--stu-ink-mute, rgba(28, 42, 34, 0.44));
+}
+.rail-steps li.done .rail-dot { background: var(--stu-accent, #b86f5c); color: #fff; }
+.rail-steps strong { display: block; font-size: 12.5px; font-weight: 600; color: var(--stu-ink, #1c2a22); line-height: 1.5; }
+.rail-steps span { font-size: 11px; color: var(--stu-ink-mute, rgba(28, 42, 34, 0.44)); line-height: 1.5; }
+
+.rail-feed { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.rail-feed li {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 0; border-top: 1px solid var(--stu-line, rgba(28, 42, 34, 0.1));
+  font-size: 11.5px;
+}
+.rail-feed li:first-child { border-top: none; }
+.feed-type {
+  flex-shrink: 0; font-size: 10.5px; font-weight: 600;
+  color: var(--stu-accent-deep, #98523f); background: rgba(184, 111, 92, 0.13);
+  border-radius: 6px; padding: 1px 6px;
+}
+.feed-topic { flex: 1; min-width: 0; color: var(--stu-ink, #1c2a22); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feed-time { flex-shrink: 0; color: var(--stu-ink-mute, rgba(28, 42, 34, 0.44)); font-size: 10.5px; }
+.rail-empty { margin: 0; font-size: 11.5px; line-height: 1.6; color: var(--stu-ink-mute, rgba(28, 42, 34, 0.44)); }
+.rail-next {
+  margin: 0; font-size: 12px; line-height: 1.65; color: var(--stu-ink-soft, rgba(28, 42, 34, 0.64));
+  padding: 9px 10px; border-radius: 11px; background: rgba(63, 112, 143, 0.09);
+  border: 1px solid rgba(63, 112, 143, 0.16);
+}
+.rail-cta {
+  display: block; text-align: center; text-decoration: none;
+  font-size: 12.5px; font-weight: 600; color: #fff;
+  background: var(--stu-accent, #b86f5c); border-radius: 999px; padding: 9px 12px;
+  transition: background 0.2s;
+}
+.rail-cta:hover { background: var(--stu-accent-deep, #98523f); }
+
+@media (max-width: 1280px) {
+  .explore-rail { width: 232px; }
+}
+@media (max-width: 1100px) {
+  .explore-rail { display: none; }
+}
+
+/* ===== 课程选择弹窗：居中、按年级+学科分组、可搜索、键盘可用 ===== */
+.picker-mask {
+  /* 低于消息提示（2000+），保证「先选一课」的提示不会被弹窗盖住 */
+  position: fixed; inset: 0; z-index: 1990;
+  display: flex; align-items: center; justify-content: center;
+  padding: 24px;
+  background: rgba(38, 28, 20, 0.44);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  animation: picker-mask-in 0.18s ease;
+}
+@keyframes picker-mask-in { from { opacity: 0; } to { opacity: 1; } }
+.picker-dialog {
+  width: min(1060px, 100%);
+  max-height: min(780px, calc(100vh - 48px));
+  display: flex; flex-direction: column; min-height: 0;
+  background: #fffdf9;
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  border-radius: 22px;
+  box-shadow: 0 44px 90px -44px rgba(60, 45, 32, 0.55);
+  overflow: hidden;
+  animation: picker-dialog-in 0.22s ease;
+}
+@keyframes picker-dialog-in {
+  from { opacity: 0; transform: translateY(16px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+.picker-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
+  padding: 20px 24px 14px; border-bottom: 1px solid #f2e9dd;
+}
+.picker-head h2 { margin: 0; font-size: 20px; color: var(--stu-ink, #1c2a22); }
+.picker-sub { margin: 6px 0 0; font-size: 12.5px; color: var(--stu-ink-mute, rgba(28, 42, 34, 0.5)); }
+.picker-close {
+  flex-shrink: 0; width: 30px; height: 30px; border-radius: 50%;
+  border: 1px solid #e2d9cc; background: #fff; color: #7c7268;
+  font-size: 18px; line-height: 1; cursor: pointer; transition: all 0.2s;
+}
+.picker-close:hover { background: #f6efe4; color: var(--stu-accent-deep, #98523f); }
+.picker-close:focus-visible { outline: 2px solid #b56820; outline-offset: 2px; }
+
+.picker-toolbar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px;
+  padding: 13px 24px; background: #fdf8f2; border-bottom: 1px solid #f4ece1;
+}
+.picker-grades, .picker-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.picker-grade, .picker-filter {
+  border: 1px solid #e6dccd; background: #fff; color: #6c6259;
+  border-radius: 999px; padding: 5px 12px; font-family: inherit;
+  font-size: 12.5px; cursor: pointer; transition: all 0.16s;
+}
+.picker-grade:hover, .picker-filter:hover { border-color: #d9c6b4; color: var(--stu-accent-deep, #98523f); }
+.picker-grade.active, .picker-filter.active {
+  background: var(--stu-accent, #b86f5c); border-color: var(--stu-accent, #b86f5c);
+  color: #fff; font-weight: 600;
+}
+.picker-filter em { font-style: normal; margin-left: 5px; font-size: 11px; opacity: 0.72; }
+.picker-grade:focus-visible, .picker-filter:focus-visible { outline: 2px solid #b56820; outline-offset: 2px; }
+.picker-search { flex: 1 1 220px; min-width: 170px; }
+.picker-search input {
+  width: 100%; padding: 8px 14px; border-radius: 999px; box-sizing: border-box;
+  border: 1px solid #e6dccd; background: #fff; font-size: 13px; color: var(--stu-ink, #1c2a22);
+  outline: none; transition: border-color 0.2s;
+}
+.picker-search input:focus { border-color: var(--stu-accent, #b86f5c); }
+
+.picker-body {
+  flex: 1; min-height: 0; overflow-y: auto;
+  padding: 16px 24px 10px; display: flex; flex-direction: column; gap: 18px;
+}
+.picker-group-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  margin-bottom: 10px; padding-bottom: 6px; border-bottom: 1px dashed #ece2d5;
+}
+.picker-group-head h3 { margin: 0; font-size: 14px; font-weight: 700; color: #5c4f47; }
+.picker-group-head span { font-size: 11.5px; color: #a89c8e; }
+.picker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(268px, 1fr)); gap: 12px; }
+.picker-card {
+  display: flex; flex-direction: column; gap: 6px; text-align: left;
+  padding: 13px 14px; border-radius: 14px; cursor: pointer; font-family: inherit;
+  border: 1.5px solid #ece2d5; background: #fff;
+  transition: border-color 0.18s, box-shadow 0.18s, background 0.18s, transform 0.18s;
+}
+.picker-card:hover { border-color: #d9b8a8; background: #fffaf5; transform: translateY(-1px); }
+.picker-card.focused { border-color: var(--stu-accent, #b86f5c); box-shadow: 0 0 0 3px rgba(184, 111, 92, 0.16); }
+.picker-card.selected { border-color: var(--stu-accent, #b86f5c); background: #fdf2ec; }
+.picker-card:focus-visible { outline: 2px solid #b56820; outline-offset: 2px; }
+.picker-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.picker-card-title { font-size: 14px; font-weight: 600; line-height: 1.45; color: var(--stu-ink, #1c2a22); }
+.picker-card-current {
+  flex-shrink: 0; font-size: 10.5px; font-weight: 700; color: #fff;
+  background: var(--stu-accent, #b86f5c); border-radius: 999px; padding: 1px 8px;
+}
+.picker-card-desc {
+  font-size: 12px; line-height: 1.55; color: #7c7268;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.picker-card-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11px; color: #8e8478; }
+.picker-diff { padding: 1px 7px; border-radius: 999px; font-weight: 600; }
+.picker-diff.easy { background: #eaf0ec; color: #6f927f; }
+.picker-diff.medium { background: #f6efe4; color: #a35a47; }
+.picker-diff.hard { background: #f7ece8; color: #b3402f; }
+.picker-state { padding: 1px 7px; border-radius: 999px; font-weight: 600; }
+.picker-state.todo { background: #f1eee9; color: #8e8478; }
+.picker-state.learning { background: #fdf0d8; color: #99701f; }
+.picker-state.mastered { background: #e7f2ea; color: #4d7a5f; }
+.picker-card-progress { display: flex; align-items: center; gap: 8px; font-size: 10.5px; color: #8e8478; }
+.picker-bar { flex: 1; height: 5px; border-radius: 999px; background: #efe7db; overflow: hidden; }
+.picker-bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #d8a06a, #b86f5c); }
+.picker-card-progress b { flex-shrink: 0; font-weight: 600; }
+.picker-card-hint {
+  font-size: 11px; line-height: 1.5; color: #9c9286;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.picker-empty { margin: 0; padding: 48px 0; text-align: center; font-size: 13px; color: #a89c8e; }
+.picker-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 24px 16px; border-top: 1px solid #f2e9dd; background: #fdf8f2;
+}
+.picker-foot-tip { font-size: 12px; color: var(--stu-ink-mute, rgba(28, 42, 34, 0.5)); }
+
+@media (max-width: 900px) {
+  .picker-mask { padding: 12px; }
+  .picker-grid { grid-template-columns: 1fr; }
+  .picker-head, .picker-toolbar, .picker-body, .picker-foot { padding-left: 16px; padding-right: 16px; }
+}
+
 </style>

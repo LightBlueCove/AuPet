@@ -195,7 +195,7 @@
         <el-table-column label="性别" width="60">
           <template #default="{ row }">{{ row.gender === 'male' ? '男' : '女' }}</template>
         </el-table-column>
-        <el-table-column label="积分" width="80">
+        <el-table-column label="经验" width="80">
           <template #default="{ row }">
             <span :class="row.points >= 0 ? 'text-good' : 'text-warning'">{{ row.points }}</span>
           </template>
@@ -248,7 +248,7 @@
           <h4>基本信息</h4>
           <div class="info-grid">
             <div class="info-item">
-              <span class="label">积分</span>
+              <span class="label">经验</span>
               <span class="value" :class="currentStudent.points >= 0 ? 'text-good' : 'text-warning'">{{ currentStudent.points }}</span>
             </div>
             <div class="info-item">

@@ -7,6 +7,7 @@ export const useUserStore = defineStore('user', () => {
   // 初始值为空，由各页面在 onMounted 时从后端 API 填充
   const studentInfo = reactive({
     name: '',
+    nickname: '',
     avatar: DEFAULT_STUDENT_AVATAR,
     class: '',
     email: '',
@@ -24,23 +25,12 @@ export const useUserStore = defineStore('user', () => {
 
   const petExp = ref(0)
   const petMaxExp = ref(0)
+  const petLevel = ref('')
   const userPoints = ref(0)
   const completedTasks = ref(0)
   const rank = ref(0)
   const educationStage = ref<'primary' | 'senior'>('primary')
   const grade = ref('')
-
-  function spendPoints(amount: number): boolean {
-    if (userPoints.value >= amount) {
-      userPoints.value -= amount
-      return true
-    }
-    return false
-  }
-
-  function addExp(exp: number) {
-    petExp.value = Math.min(petExp.value + exp, petMaxExp.value)
-  }
 
   function updateStudentInfo(data: Partial<typeof studentInfo>) {
     Object.assign(studentInfo, data)
@@ -54,6 +44,7 @@ export const useUserStore = defineStore('user', () => {
   function applyDashboard(data: any) {
     if (!data) return
     if (data.studentName !== undefined) studentInfo.name = data.studentName
+    if (data.nickname !== undefined) studentInfo.nickname = data.nickname
     if (data.avatar !== undefined) studentInfo.avatar = data.avatar
     if (data.className !== undefined) studentInfo.class = data.className
     if (data.petName !== undefined) petInfo.name = data.petName
@@ -84,11 +75,12 @@ export const useUserStore = defineStore('user', () => {
       if (p.adoptDate !== undefined) petInfo.birthday = p.adoptDate
       if (p.exp !== undefined) petExp.value = p.exp
       if (p.maxExp !== undefined) petMaxExp.value = p.maxExp
+      if (p.level !== undefined) petLevel.value = p.level
     }
   }
 
   return {
-    studentInfo, petInfo, petExp, petMaxExp, userPoints, completedTasks, rank, educationStage, grade,
-    spendPoints, addExp, updateStudentInfo, updatePetInfo, applyDashboard, applyMyPet,
+    studentInfo, petInfo, petExp, petMaxExp, petLevel, userPoints, completedTasks, rank, educationStage, grade,
+    updateStudentInfo, updatePetInfo, applyDashboard, applyMyPet,
   }
 })

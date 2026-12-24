@@ -8,21 +8,48 @@ export const studentApi = {
     api.post('/student/learning-support/rating', data),
   getDashboard: () => sGet('/student/dashboard'),
   getMyPet: () => sGet('/student/mypet'),
-  getShopItems: () => sGet('/student/shop'),
-  buyItem: (itemId: number) => api.post('/student/shop/buy', { itemId }),
   getChatHistory: () => sGet('/student/chat'),
   sendChat: (message: string) => api.post('/student/chat', { message }, { timeout: 90000 }),
-  getDiaries: () => sGet('/student/diaries'),
-  createDiary: (data: any) => api.post('/student/diaries', data),
   getEmotions: () => sGet('/student/emotions'),
   recordEmotion: (data: any) => api.post('/student/emotions', data),
+
+  // ===== 我的问题（真表 inquiry_questions）：提出、改状态、验证小测 =====
+  getQuestions: (params?: { status?: string; courseId?: number }) => {
+    const qs = new URLSearchParams()
+    if (params?.status) qs.set('status', params.status)
+    if (params?.courseId) qs.set('courseId', String(params.courseId))
+    const tail = qs.toString()
+    return sGet(`/student/inquiry/questions${tail ? '?' + tail : ''}`)
+  },
+  createQuestion: (data: { question: string; guess?: string; courseId?: number }) =>
+    api.post('/student/inquiry/questions', data, { _silent: true } as any),
+  updateQuestion: (id: number, data: { status?: string; guess?: string }) =>
+    api.put(`/student/inquiry/questions/${id}`, data, { _silent: true } as any),
+  verifyQuestion: (id: number, data: { questions?: any[]; answers?: number[] }) =>
+    api.post(`/student/inquiry/questions/${id}/verify`, data, { timeout: 120000 }),
+  // 研习档案：只读聚合（问题／资料／对话／测验／编程／心情）
+  getArchive: () => sGet('/student/inquiry/archive'),
   getTasks: () => sGet('/student/tasks'),
   updateTask: (id: number, data: any) => api.put(`/student/tasks/${id}`, data),
   getClassMates: () => sGet('/student/classmates'),
   getClassStats: () => sGet('/student/class-stats'),
-  getPetShop: () => sGet('/student/pet-shop'),
-  buyPet: (petId: number) => api.post('/student/pet-shop/buy', { petId }),
   getPoints: () => sGet('/student/points'),
+
+  // ===== 设置页：资料 / 密码 / 伙伴 / 学习偏好（全部落库，返回回读结果） =====
+  getSettings: () => sGet('/student/settings'),
+  saveProfile: (data: { nickname: string; avatar: string; email: string; phone: string }) =>
+    api.put('/student/settings/profile', data, { _silent: true } as any),
+  changePassword: (data: { oldPassword: string; newPassword: string }) =>
+    api.post('/student/settings/password', data, { _silent: true } as any),
+  savePartner: (data: { petName: string; callName: string; birthday: string; petId: number }) =>
+    api.put('/student/settings/partner', data, { _silent: true } as any),
+  savePreferences: (data: { dailyGoal: number; reminderEnabled: boolean; remindStart: string; remindEnd: string }) =>
+    api.put('/student/settings/preferences', data, { _silent: true } as any),
+
+  // ===== 家长知情同意：状态、撤回、条款 =====
+  getConsentStatus: () => sGet('/consent/status'),
+  revokeConsent: (reason: string) => api.post('/consent/revoke', { reason }, { _silent: true } as any),
+  getConsentTerms: () => sGet('/consent/terms'),
 
   // ===== AI通识课教学助手 =====
   getAICourses: (grade: string) => sGet(`/student/ai/courses?grade=${grade}`),

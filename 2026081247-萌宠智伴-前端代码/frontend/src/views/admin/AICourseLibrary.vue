@@ -196,7 +196,7 @@ const GRADE_OPTIONS = [
   { value: 'high_school', label: '高中' }
 ]
 
-const CATEGORY_OPTIONS = ['AI基础', '编程入门', '算法思维', '机器学习', '伦理安全']
+const CATEGORY_OPTIONS = ['AI基础', 'AI发展历程', '编程入门', '算法思维', '机器学习', '伦理安全']
 
 const DIFFICULTY_OPTIONS = [
   { value: 'easy', label: '简单' },

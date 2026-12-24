@@ -1,27 +1,37 @@
 <script setup lang="ts">
+/**
+ * 研习档案（原「成长记录」升级）
+ * 只读聚合：问题、资料（课程图册）、对话、测验、编程提交、心情 —— 全部来自现有表。
+ * 本页不新增任何写入，唯一会写库的动作仍是「记心情」（student_emotions）。
+ */
 import { ref, computed, onMounted } from 'vue'
-import { useUserStore } from '../../stores/user'
 import { studentApi } from '../../api/student'
 
-const userStore = useUserStore()
+interface TimelineItem {
+  type: string
+  typeLabel: string
+  title: string
+  detail: string
+  at: string
+  link: string
+}
 
-interface MoodEntry { date: string; mood: string; note: string }
-const moodEntries = ref<Record<string, MoodEntry>>({})
+const loading = ref(true)
+const pad = (n: number) => String(n).padStart(2, '0')
+const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+const timeline = ref<TimelineItem[]>([])
+const steps = ref<any[]>([])
+const doneSteps = ref(0)
+const summary = ref<any>({})
+const activeType = ref('')
+const visibleCount = ref(24)
 
-interface Goal { id: number; title: string; completed: boolean; deadline: string }
-const goals = ref<Goal[]>([])
-
-interface Achievement { id: number; title: string; icon: string; description: string; unlocked: boolean }
-const achievements = ref<Achievement[]>([])
-
-const pointHistory = ref([
-  { date: '', points: 0 },
-])
-
-const selectedDate = ref(new Date().toISOString().split('T')[0] || '')
+// 心情：保留原来的真实写入（student_emotions）
+const moodEntries = ref<Record<string, any>>({})
+const selectedDate = ref(ymd(new Date()))
 const newNote = ref('')
-const newGoal = ref('')
 const currentMood = ref('/images/Mood_Diary/happy.jpg')
+const pointHistory = ref<Array<{ date: string; points: number }>>([])
 
 const moodList = [
   { emoji: '/images/Mood_Diary/happy.jpg', name: '开心' }, { emoji: '/images/Mood_Diary/relax.jpg', name: '愉快' },
@@ -29,31 +39,67 @@ const moodList = [
   { emoji: '/images/Mood_Diary/angry.jpg', name: '生气' }, { emoji: '/images/Mood_Diary/shock.jpg', name: '困倦' },
 ]
 
+const filters = [
+  { key: '', label: '全部' },
+  { key: 'question', label: '问题' },
+  { key: 'material', label: '资料' },
+  { key: 'chat', label: '对话' },
+  { key: 'quiz', label: '测验' },
+  { key: 'programming', label: '编程' },
+  { key: 'mood', label: '心情' },
+]
+
+const typeDot: Record<string, string> = {
+  question: '问', guess: '猜', resolved: '解', material: '料',
+  chat: '聊', quiz: '试', programming: '码', mood: '心',
+}
+
+const filtered = computed(() => {
+  if (!activeType.value) return timeline.value
+  if (activeType.value === 'question') return timeline.value.filter(t => ['question', 'guess', 'resolved'].includes(t.type))
+  return timeline.value.filter(t => t.type === activeType.value)
+})
+const shown = computed(() => filtered.value.slice(0, visibleCount.value))
+
 const weekDays = computed(() => {
   const days = []
   const today = new Date()
-  const weekDayNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+  const names = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
   for (let i = 6; i >= 0; i--) {
     const date = new Date(today)
     date.setDate(today.getDate() - i)
-    const dateStr = date.toISOString().split('T')[0] || ''
-    days.push({ date: dateStr, day: date.getDate(), weekDay: weekDayNames[date.getDay()] || '周一', entry: moodEntries.value[dateStr] || null })
+    const dateStr = ymd(date)
+    days.push({ date: dateStr, day: date.getDate(), weekDay: names[date.getDay()],
+      entry: moodEntries.value[dateStr] || null })
   }
   return days
 })
 
-const getMoodEmoji = (day: any) => day.entry?.mood || '/images/Mood_Diary/happy.jpg'
-
-const getMoodBg = (day: any) => {
-  if (!day.entry) return 'rgba(255, 250, 235, 0.3)'
-  const moodColors: Record<string, string> = {
-    '/images/Mood_Diary/happy.jpg': 'rgba(76, 175, 80, 0.2)', '/images/Mood_Diary/relax.jpg': 'rgba(33, 150, 243, 0.2)',
-    '/images/Mood_Diary/puzzled.jpg': 'rgba(158, 158, 158, 0.2)', '/images/Mood_Diary/sad.jpg': 'rgba(244, 67, 54, 0.2)'
+const moodBg = (day: any) => {
+  if (!day.entry) return 'rgba(255, 255, 255, 0.35)'
+  const map: Record<string, string> = {
+    '/images/Mood_Diary/happy.jpg': 'rgba(184, 111, 92, 0.16)',
+    '/images/Mood_Diary/relax.jpg': 'rgba(63, 112, 143, 0.14)',
+    '/images/Mood_Diary/puzzled.jpg': 'rgba(191, 151, 70, 0.16)',
+    '/images/Mood_Diary/sad.jpg': 'rgba(63, 112, 143, 0.22)',
   }
-  return moodColors[day.entry.mood] || 'rgba(255, 250, 235, 0.3)'
+  return map[day.entry.mood] || 'rgba(255, 255, 255, 0.35)'
 }
 
-const maxPoints = computed(() => Math.max(...pointHistory.value.map(p => p.points), 100))
+const selectDay = (date: string) => {
+  selectedDate.value = date
+  const entry = moodEntries.value[date]
+  if (entry?.mood) currentMood.value = entry.mood
+}
+
+const setMood = (mood: string) => {
+  currentMood.value = mood
+  const date = selectedDate.value
+  const entry = moodEntries.value[date] || { date, mood, note: '' }
+  entry.mood = mood
+  moodEntries.value[date] = entry
+  studentApi.recordEmotion({ date, mood }).catch(() => {})
+}
 
 const addNote = async () => {
   if (!newNote.value.trim()) return
@@ -67,193 +113,286 @@ const addNote = async () => {
   newNote.value = ''
   try {
     await studentApi.recordEmotion({ date, mood, note: noteText })
+    await loadArchive()
+  } catch (e) { /* 失败保持本地状态，不阻塞 */ }
+}
+
+const maxPoints = computed(() => Math.max(...pointHistory.value.map(p => p.points), 100))
+const bars = computed(() => pointHistory.value.filter(p => !!p.date))
+
+async function loadArchive() {
+  try {
+    const data: any = await studentApi.getArchive()
+    timeline.value = data?.timeline || []
+    steps.value = data?.steps || []
+    doneSteps.value = data?.doneSteps || 0
+    summary.value = data?.summary || {}
   } catch (e) {
-    // 失败保持本地已更新状态，不阻塞用户
+    timeline.value = []
+  } finally {
+    loading.value = false
   }
 }
-
-const setMood = (mood: string) => {
-  currentMood.value = mood
-  const date = selectedDate.value
-  const entry = moodEntries.value[date] || { date, mood: '/images/Mood_Diary/happy.jpg', note: '' }
-  entry.mood = mood
-  moodEntries.value[date] = entry
-  // 记录心情到后端（失败不影响本地体验）
-  studentApi.recordEmotion({ date, mood }).catch(() => {})
-}
-
-const addGoal = () => {
-  if (!newGoal.value.trim()) return
-  const deadline = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0] || ''
-  goals.value.push({ id: Date.now(), title: newGoal.value, completed: false, deadline })
-  newGoal.value = ''
-}
-
-const toggleGoal = (goal: Goal) => { goal.completed = !goal.completed }
 
 onMounted(async () => {
-  try {
-    const data: any = await studentApi.getDiaries()
-    if (data) {
-      if (data.moodEntries) moodEntries.value = data.moodEntries
-      if (Array.isArray(data.goals)) goals.value = data.goals
-      if (Array.isArray(data.achievements)) achievements.value = data.achievements
-      if (Array.isArray(data.pointHistory)) pointHistory.value = data.pointHistory
-    }
-  } catch (e) {
-    // API 失败时保持页面可用
-  }
+  const [emotions, points] = await Promise.all([
+    studentApi.getEmotions().catch(() => null),
+    studentApi.getPoints().catch(() => null),
+  ])
+  if ((emotions as any)?.moodEntries) moodEntries.value = (emotions as any).moodEntries
+  if (Array.isArray(points)) pointHistory.value = points.filter((p: any) => p.date)
+  const todayEntry = moodEntries.value[selectedDate.value]
+  if (todayEntry?.mood) currentMood.value = todayEntry.mood
+  await loadArchive()
 })
 </script>
 
 <template>
-<div class="diary-page">
-  <div class="content-grid">
-    <!-- Week Mood -->
-    <div class="week-mood-section">
-      <div class="section-header"><h3>近一周心情</h3></div>
-      <div class="week-mood-cards">
-        <div v-for="day in weekDays" :key="day.date" class="mood-card" :class="{ 'has-entry': day.entry, 'selected': day.date === selectedDate }" :style="{ background: getMoodBg(day) }" @click="selectedDate = day.date || selectedDate">
-          <div class="mood-date">
-            <span class="week-day">{{ day.weekDay }}</span>
-            <span class="day-num">{{ day.day }}</span>
-          </div>
-          <img class="mood-img" :src="getMoodEmoji(day)" />
-          <div class="mood-note" v-if="day.entry">{{ day.entry.note.substring(0, 15) }}{{ day.entry.note.length > 15 ? '...' : '' }}</div>
-        </div>
+  <div class="archive-page">
+    <header class="page-hero">
+      <div>
+        <p class="eyebrow">过程记录 · 反思回顾</p>
+        <h2>研习档案</h2>
+        <p class="hero-sub">
+          这里只摆真实发生过的事：你提的问题、看过的资料、和 AI 的对话、做过的测验、跑通的代码、记下的心情。
+          一条时间线按发生顺序排，点任意一条都能回到当时那一页。
+        </p>
       </div>
-    </div>
+      <div class="hero-stats">
+        <div><strong>{{ summary.questionCount || 0 }}</strong><span>提出问题</span></div>
+        <div><strong>{{ summary.resolvedCount || 0 }}</strong><span>已验证解决</span></div>
+        <div><strong>{{ summary.quizCount || 0 }}</strong><span>小试次数</span></div>
+        <div><strong>{{ doneSteps }}/6</strong><span>探究环节</span></div>
+      </div>
+    </header>
 
-    <!-- Diary -->
-    <div class="diary-section">
-      <div class="section-header"><h3>日记内容 - {{ selectedDate }}</h3></div>
-      <div class="diary-content">
-        <div class="mood-selector">
-          <span class="mood-label">选择心情：</span>
-          <div class="mood-options">
-            <button v-for="mood in moodList" :key="mood.emoji" class="mood-btn" :class="{ active: currentMood === mood.emoji }" @click="setMood(mood.emoji)">
-              <img class="mood-icon" :src="mood.emoji" :alt="mood.name" />
+    <div class="archive-grid">
+      <section class="card steps-card">
+        <div class="card-head"><h3>六步完成度</h3><span>{{ doneSteps }}/6</span></div>
+        <ul class="step-list">
+          <li v-for="s in steps" :key="s.key" :class="{ done: s.done }">
+            <i class="step-dot">{{ s.done ? '✓' : '·' }}</i>
+            <div>
+              <strong>{{ s.label }}</strong>
+              <span>{{ s.hint }}</span>
+            </div>
+          </li>
+        </ul>
+        <router-link class="card-link" to="/student/questions">去「我的问题」写一条 →</router-link>
+      </section>
+
+      <section class="card timeline-card">
+        <div class="card-head">
+          <h3>过程时间线</h3>
+          <span>共 {{ filtered.length }} 条</span>
+        </div>
+        <div class="filter-row">
+          <button v-for="f in filters" :key="f.key" class="filter-btn"
+                  :class="{ active: activeType === f.key }" @click="activeType = f.key; visibleCount = 24">
+            {{ f.label }}
+          </button>
+        </div>
+
+        <p v-if="loading" class="empty-tip">正在汇总你的过程记录…</p>
+        <ol v-else-if="shown.length" class="timeline">
+          <li v-for="(item, i) in shown" :key="i" class="tl-item" :class="'tl-' + item.type">
+            <i class="tl-dot">{{ typeDot[item.type] || '记' }}</i>
+            <div class="tl-body">
+              <div class="tl-top">
+                <span class="tl-label">{{ item.typeLabel }}</span>
+                <span class="tl-time">{{ item.at }}</span>
+              </div>
+              <p class="tl-title">{{ item.title }}</p>
+              <p v-if="item.detail" class="tl-detail">{{ item.detail }}</p>
+              <router-link v-if="item.link" class="tl-link" :to="item.link">回到这一页 →</router-link>
+            </div>
+          </li>
+        </ol>
+        <p v-else class="empty-tip">这一类还没有记录。去研习台提一个问题、做一次小试、或者看一节课的图册。</p>
+        <button v-if="filtered.length > shown.length" class="more-btn" @click="visibleCount += 24">
+          再看 24 条（还有 {{ filtered.length - shown.length }} 条）
+        </button>
+      </section>
+
+      <section class="card mood-week">
+        <div class="card-head"><h3>近一周心情</h3><span>点一天可以补记</span></div>
+        <div class="mood-cards">
+          <div v-for="day in weekDays" :key="day.date" class="mood-card"
+               :class="{ selected: day.date === selectedDate }" :style="{ background: moodBg(day) }"
+               @click="selectDay(day.date)">
+            <span class="mood-weekday">{{ day.weekDay }}</span>
+            <span class="mood-daynum">{{ day.day }}</span>
+            <img class="mood-img" :src="day.entry?.mood || '/images/Mood_Diary/happy.jpg'" alt="心情" />
+            <span v-if="day.entry?.note" class="mood-note">{{ day.entry.note.slice(0, 12) }}</span>
+          </div>
+        </div>
+
+        <div class="mood-editor">
+          <div class="mood-picker">
+            <button v-for="m in moodList" :key="m.emoji" class="mood-btn"
+                    :class="{ active: currentMood === m.emoji }" @click="setMood(m.emoji)">
+              <img :src="m.emoji" :alt="m.name" />
             </button>
           </div>
+          <div class="note-row">
+            <input v-model="newNote" placeholder="写下今天的心情或一句反思…" @keyup.enter="addNote" />
+            <button @click="addNote">记下</button>
+          </div>
+          <p class="mood-hint">{{ selectedDate }} · 心情与一句话会写进档案时间线</p>
         </div>
-        <div class="diary-note" v-if="moodEntries[selectedDate]?.note"><p>{{ moodEntries[selectedDate]?.note }}</p></div>
-        <div class="add-note">
-          <input v-model="newNote" placeholder="写下今天的心情..." @keyup.enter="addNote" />
-          <button @click="addNote">添加</button>
-        </div>
-      </div>
-    </div>
+      </section>
 
-    <!-- Goals -->
-    <div class="goals-section">
-      <div class="section-header"><h3>我的目标</h3></div>
-      <div class="goals-list">
-        <div v-for="goal in goals" :key="goal.id" class="goal-item" :class="{ completed: goal.completed }" @click="toggleGoal(goal)">
-          <div class="goal-checkbox"><span v-if="goal.completed">✓</span></div>
-          <div class="goal-info">
-            <span class="goal-title">{{ goal.title }}</span>
-            <span class="goal-deadline">截止: {{ goal.deadline }}</span>
+      <section class="card points-card">
+        <div class="card-head"><h3>经验明细</h3><span>近 7 条发放记录</span></div>
+        <div v-if="bars.length" class="bars">
+          <div v-for="(item, i) in bars" :key="i" class="bar-col">
+            <span class="bar-val">{{ item.points }}</span>
+            <div class="bar" :style="{ height: Math.max(6, item.points / maxPoints * 100) + '%' }"></div>
+            <span class="bar-date">{{ item.date.slice(5) }}</span>
           </div>
         </div>
-        <div class="add-goal">
-          <input v-model="newGoal" placeholder="添加新目标..." @keyup.enter="addGoal" />
-          <button @click="addGoal">+</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Achievements -->
-    <div class="achievements-section">
-      <div class="section-header"><h3>成就墙</h3></div>
-      <div class="achievements-grid">
-        <div v-for="achievement in achievements" :key="achievement.id" class="achievement-card" :class="{ locked: !achievement.unlocked }">
-          <img class="achievement-icon" :src="achievement.icon" />
-          <div class="achievement-info">
-            <h4>{{ achievement.title }}</h4>
-            <p>{{ achievement.description }}</p>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Points Chart -->
-    <div class="chart-section">
-      <div class="section-header"><h3>积分明细</h3></div>
-      <div class="chart-container">
-        <div class="y-axis">
-          <span v-for="i in 5" :key="i">{{ Math.round(maxPoints / 5 * (6 - i)) }}</span>
-        </div>
-        <div class="chart-area">
-          <div class="chart-grid">
-            <div v-for="i in 5" :key="i" class="grid-line"></div>
-          </div>
-          <div class="chart-bars">
-            <div v-for="(item, index) in pointHistory" :key="index" class="bar-container">
-              <div class="bar" :style="{ height: (item.points / maxPoints * 100) + '%' }">
-                <span class="bar-value">{{ item.points }}</span>
-              </div>
-              <span class="bar-label">{{ item.date.split('-')[2] }}日</span>
-            </div>
-          </div>
-        </div>
-      </div>
+        <p v-else class="empty-tip">还没有经验发放记录。老师发放经验后，会出现在这里。</p>
+      </section>
     </div>
   </div>
-</div>
 </template>
 
 <style scoped>
-.diary-page { padding: 12px; }
-.content-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; }
-.week-mood-section { grid-column: span 2; background: rgba(255, 250, 235, 0.98); border-radius: 15px; padding: 25px; box-shadow: 0 4px 15px rgba(0, 0, 0, 0.15); }
-.section-header { margin-bottom: 20px; padding-bottom: 15px; border-bottom: 2px solid white; }
-.section-header h3 { color: #ffb74d; font-size: 18px; }
-.week-mood-cards { display: grid; grid-template-columns: repeat(7, 1fr); gap: 15px; }
-.mood-card { border-radius: 15px; padding: 20px 15px; text-align: center; cursor: pointer; transition: all 0.3s ease; border: 2px solid transparent; display: flex; flex-direction: column; align-items: center; gap: 10px; }
-.mood-card:hover { transform: translateY(-5px); box-shadow: 0 4px 15px rgba(0, 0, 0, 0.15); }
-.mood-card.selected { border-color: #ffb74d; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12); }
-.mood-date { display: flex; flex-direction: column; gap: 3px; }
-.week-day { font-size: 12px; color: #666; }
-.day-num { font-size: 24px; font-weight: bold; color: #333; }
-.mood-img { width: 40px; height: 40px; object-fit: contain; }
-.mood-note { font-size: 11px; color: #666; line-height: 1.4; }
-.diary-section, .goals-section, .achievements-section, .chart-section { background: rgba(255, 250, 235, 0.98); border-radius: 5px; padding: 25px; box-shadow: 0 4px 15px rgba(0, 0, 0, 0.15); }
-.mood-selector { margin-bottom: 15px; }
-.mood-label { font-size: 14px; color: #666; display: block; margin-bottom: 10px; }
-.mood-options { display: flex; gap: 10px; flex-wrap: wrap; }
-.mood-btn { width: 50px; height: 50px; border: 2px solid #e0e0e0; border-radius: 5px; background: white; cursor: pointer; transition: all 0.3s ease; display: flex; align-items: center; justify-content: center; padding: 5px; }
-.mood-icon { width: 36px; height: 36px; object-fit: contain; }
-.mood-btn:hover { transform: scale(1.1); border-color: #ffb74d; }
-.mood-btn.active { border-color: #ffb74d; background: rgba(137, 133, 207, 0.1); box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.1); }
-.diary-note { background: white; padding: 15px; border-radius: 5px; margin-bottom: 15px; }
-.diary-note p { color: #333; font-size: 14px; line-height: 1.6; }
-.add-note, .add-goal { display: flex; gap: 10px; }
-.add-note input, .add-goal input { flex: 1; padding: 10px 15px; border: 2px solid #e0e0e0; border-radius: 5px; font-size: 14px; }
-.add-note button, .add-goal button { padding: 10px 20px; background: #ffb74d; color: white; border: none; border-radius: 5px; cursor: pointer; }
-.goals-list { display: flex; flex-direction: column; gap: 10px; }
-.goal-item { display: flex; align-items: center; gap: 15px; padding: 15px; background: white; border-radius: 5px; cursor: pointer; transition: all 0.3s ease; }
-.goal-item.completed { opacity: 0.6; }
-.goal-item.completed .goal-title { text-decoration: line-through; }
-.goal-checkbox { width: 24px; height: 24px; border: 2px solid #ffb74d; border-radius: 5px; display: flex; align-items: center; justify-content: center; font-size: 14px; color: #ffb74d; }
-.goal-item.completed .goal-checkbox { background: #ffb74d; color: white; }
-.goal-info { flex: 1; display: flex; align-items: center; justify-content: space-between; }
-.goal-title { font-size: 14px; color: #333; }
-.goal-deadline { font-size: 12px; color: #999; }
-.achievements-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 15px; }
-.achievement-card { display: flex; align-items: center; gap: 15px; padding: 15px; background: #ffb74d; border-radius: 5px; color: white; transition: all 0.3s ease; }
-.achievement-card.locked { background: #e0e0e0; opacity: 0.6; }
-.achievement-icon { width: 50px; height: 50px; object-fit: contain; border-radius: 8px; }
-.achievement-info h4 { font-size: 16px; margin-bottom: 5px; font-weight: bold; }
-.achievement-info p { font-size: 12px; opacity: 0.8; }
-.chart-container { display: flex; gap: 10px; height: 200px; }
-.y-axis { display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end; font-size: 11px; color: #999; padding-right: 10px; }
-.chart-area { flex: 1; position: relative; background: white; border-radius: 5px; padding: 10px; }
-.chart-grid { position: absolute; top: 10px; left: 10px; right: 10px; bottom: 30px; display: flex; flex-direction: column; justify-content: space-between; }
-.grid-line { border-bottom: 1px dashed #e0e0e0; }
-.chart-bars { position: absolute; top: 10px; left: 10px; right: 10px; bottom: 30px; display: flex; justify-content: space-around; align-items: flex-end; }
-.bar-container { display: flex; flex-direction: column; align-items: center; height: 100%; justify-content: flex-end; }
-.bar { width: 30px; background: linear-gradient(180deg, #ffb74d 0%, #ff9800 100%); border-radius: 5px 5px 0 0; position: relative; transition: height 0.5s ease; min-height: 20px; }
-.bar-value { position: absolute; top: -20px; left: 50%; transform: translateX(-50%); font-size: 11px; font-weight: bold; color: #ffb74d; }
-.bar-label { font-size: 11px; color: #666; margin-top: 5px; }
-@media (max-width: 900px) { .content-grid { grid-template-columns: 1fr; } .week-mood-section { grid-column: span 1; } .week-mood-cards { grid-template-columns: repeat(4, 1fr); } .achievements-grid { grid-template-columns: 1fr; } }
+.archive-page { display: flex; flex-direction: column; gap: 16px; padding: 4px; color: var(--stu-ink); }
+.page-hero, .card {
+  background: var(--stu-card);
+  border: 1px solid var(--stu-card-line);
+  border-radius: 20px;
+  box-shadow: var(--stu-shadow), inset 0 1px 0 var(--stu-card-highlight);
+  backdrop-filter: blur(24px) saturate(150%);
+  -webkit-backdrop-filter: blur(24px) saturate(150%);
+}
+.page-hero { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 22px 26px; }
+.eyebrow { margin: 0; font-size: 11.5px; font-weight: 600; letter-spacing: .6px; text-transform: uppercase; color: var(--stu-ink-mute); }
+.page-hero h2 { margin: 6px 0 8px; font-size: 22px; font-weight: 700; }
+.hero-sub { margin: 0; max-width: 72ch; font-size: 13.5px; line-height: 1.7; color: var(--stu-ink-soft); }
+.hero-stats { display: flex; gap: 10px; flex-shrink: 0; }
+.hero-stats div {
+  min-width: 84px; text-align: center; padding: 12px 10px;
+  background: rgba(255, 255, 255, .58); border: 1px solid var(--stu-card-line); border-radius: 16px;
+}
+.hero-stats strong { display: block; font-size: 22px; font-weight: 700; color: var(--stu-accent-deep); }
+.hero-stats span { font-size: 11px; color: var(--stu-ink-mute); }
+
+.archive-grid { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 16px; align-items: start; }
+.card { padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+.card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  padding-bottom: 10px; border-bottom: 1px solid var(--stu-line); }
+.card-head h3 { margin: 0; display: flex; align-items: center; gap: 9px; font-size: 15px; font-weight: 700; }
+.card-head h3::before { content: ''; width: 4px; height: 15px; border-radius: 3px;
+  background: linear-gradient(180deg, var(--stu-accent), var(--stu-gold)); }
+.card-head span { font-size: 11.5px; color: var(--stu-ink-mute); }
+.card-link { font-size: 12.5px; font-weight: 600; color: var(--stu-accent-deep); text-decoration: none; }
+
+.step-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.step-list li { display: flex; gap: 10px; align-items: flex-start; }
+.step-dot {
+  flex-shrink: 0; width: 22px; height: 22px; border-radius: 50%; font-style: normal;
+  display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700;
+  color: var(--stu-ink-mute); background: rgba(28, 42, 34, .06); border: 1px solid var(--stu-line);
+}
+.step-list li.done .step-dot { color: #fff; background: var(--stu-accent); border-color: var(--stu-accent); }
+.step-list strong { display: block; font-size: 13px; font-weight: 600; }
+.step-list span { display: block; margin-top: 2px; font-size: 11.5px; line-height: 1.5; color: var(--stu-ink-mute); }
+
+.timeline-card { grid-column: 2; grid-row: 1 / span 3; }
+.filter-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.filter-btn {
+  height: 28px; padding: 0 12px; font-family: inherit; font-size: 12px; cursor: pointer;
+  color: var(--stu-ink-soft); background: rgba(255, 255, 255, .55);
+  border: 1px solid var(--stu-line-strong); border-radius: 999px; transition: all .18s ease;
+}
+.filter-btn:hover { color: var(--stu-accent-deep); border-color: rgba(184, 111, 92, .4); }
+.filter-btn.active { color: #fff; background: var(--stu-accent); border-color: var(--stu-accent); font-weight: 600; }
+
+.timeline {
+  list-style: none; margin: 0; padding: 0 6px 0 6px; display: flex; flex-direction: column; gap: 2px;
+  max-height: 620px; overflow-y: auto;
+}
+.tl-item { position: relative; display: flex; gap: 12px; padding: 9px 0 9px 0; }
+.tl-item::before {
+  content: ''; position: absolute; left: 13px; top: 0; bottom: 0; width: 1px; background: var(--stu-line);
+}
+.tl-item:first-child::before { top: 14px; }
+.tl-item:last-child::before { bottom: calc(100% - 20px); }
+.tl-dot {
+  position: relative; z-index: 1; flex-shrink: 0;
+  width: 27px; height: 27px; border-radius: 50%; font-style: normal;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11.5px; font-weight: 700; color: var(--stu-accent-deep);
+  background: #fffdf9; border: 1px solid rgba(184, 111, 92, .3);
+}
+.tl-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.tl-top { display: flex; align-items: baseline; gap: 8px; }
+.tl-label {
+  font-size: 10.5px; font-weight: 700; color: var(--stu-accent-deep);
+  background: var(--stu-accent-soft); border-radius: 6px; padding: 1px 7px;
+}
+.tl-time { font-size: 11px; color: var(--stu-ink-mute); }
+.tl-title { margin: 0; font-size: 13px; font-weight: 600; line-height: 1.55; color: var(--stu-ink); }
+.tl-detail { margin: 0; font-size: 12px; line-height: 1.6; color: var(--stu-ink-soft); }
+.tl-link { font-size: 11.5px; font-weight: 600; color: var(--stu-accent-deep); text-decoration: none; }
+.tl-link:hover { text-decoration: underline; }
+.tl-resolved .tl-dot { color: #4f7a52; border-color: rgba(79, 122, 82, .36); }
+.more-btn {
+  align-self: center; height: 32px; padding: 0 16px; font-family: inherit; font-size: 12.5px;
+  cursor: pointer; color: var(--stu-accent-deep); background: rgba(255, 255, 255, .6);
+  border: 1px solid var(--stu-line-strong); border-radius: 999px;
+}
+
+.mood-cards { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; }
+.mood-card {
+  display: flex; flex-direction: column; align-items: center; gap: 3px;
+  padding: 8px 4px; border-radius: 12px; cursor: pointer;
+  border: 1px solid var(--stu-card-line); transition: transform .18s ease, box-shadow .18s ease;
+}
+.mood-card:hover { transform: translateY(-2px); box-shadow: var(--stu-shadow-soft); }
+.mood-card.selected { border-color: var(--stu-accent); box-shadow: 0 0 0 3px rgba(184, 111, 92, .12); }
+.mood-weekday { font-size: 10px; color: var(--stu-ink-soft); }
+.mood-daynum { font-size: 15px; font-weight: 700; color: var(--stu-ink); }
+.mood-img { width: 26px; height: 26px; object-fit: contain; }
+.mood-note { font-size: 9.5px; color: var(--stu-ink-mute); text-align: center; line-height: 1.3; }
+.mood-editor { display: flex; flex-direction: column; gap: 10px; }
+.mood-picker { display: flex; gap: 8px; flex-wrap: wrap; }
+.mood-btn {
+  width: 38px; height: 38px; padding: 4px; cursor: pointer;
+  border: 1px solid var(--stu-line-strong); border-radius: 12px; background: rgba(255, 255, 255, .6);
+  display: flex; align-items: center; justify-content: center; transition: all .18s ease;
+}
+.mood-btn img { width: 28px; height: 28px; object-fit: contain; }
+.mood-btn:hover { transform: translateY(-2px); border-color: rgba(184, 111, 92, .45); }
+.mood-btn.active { border-color: var(--stu-accent); background: var(--stu-accent-soft); }
+.note-row { display: flex; gap: 8px; }
+.note-row input {
+  flex: 1; min-width: 0; height: 38px; padding: 0 12px; font-family: inherit; font-size: 12.5px;
+  color: var(--stu-ink); background: rgba(255, 255, 255, .6);
+  border: 1px solid var(--stu-line-strong); border-radius: 11px;
+}
+.note-row input:focus { outline: none; border-color: var(--stu-accent); box-shadow: 0 0 0 3px var(--stu-accent-soft); }
+.note-row button {
+  height: 38px; padding: 0 16px; font-family: inherit; font-size: 12.5px; font-weight: 600;
+  cursor: pointer; color: #f7f1e7; background: var(--stu-ink); border: none; border-radius: 11px;
+}
+.mood-hint { margin: 0; font-size: 11px; color: var(--stu-ink-mute); }
+
+.bars { display: flex; align-items: flex-end; gap: 8px; height: 130px; }
+.bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; gap: 4px; }
+.bar-val { font-size: 11px; font-weight: 700; color: var(--stu-accent-deep); }
+.bar { width: 100%; max-width: 26px; border-radius: 7px 7px 0 0;
+  background: linear-gradient(180deg, var(--stu-accent), var(--stu-gold)); }
+.bar-date { font-size: 10.5px; color: var(--stu-ink-mute); }
+
+.empty-tip { margin: 0; font-size: 12.5px; line-height: 1.7; color: var(--stu-ink-mute); }
+
+@media (max-width: 1200px) {
+  .archive-grid { grid-template-columns: 1fr; }
+  .timeline-card { grid-column: 1; grid-row: auto; max-height: none; }
+  .timeline { max-height: none; overflow: visible; }
+  .page-hero { flex-direction: column; align-items: flex-start; }
+}
 </style>

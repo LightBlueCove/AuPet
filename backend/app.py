@@ -9,10 +9,11 @@ import random
 import datetime
 import re
 import os
+import time
 from functools import wraps
 from urllib.parse import quote, unquote
 
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, g, has_app_context
 from flask_cors import CORS
 import pymysql
 import llm_service
@@ -47,7 +48,46 @@ def get_db():
     return pymysql.connect(**DB_CONFIG)
 
 
+def query_on(conn, sql, args=(), one=False):
+    cur = conn.cursor()
+    try:
+        cur.execute(sql, args)
+        rows = cur.fetchall()
+        return rows[0] if one and rows else (None if one else rows)
+    finally:
+        cur.close()
+
+
+def _request_db():
+    """同一请求内复用一条连接。
+
+    原来每次 query() 都新建连接，本地一次握手就要 30–45ms，
+    像学习路径这种十几次查询的接口光握手就接近 0.6s。
+    autocommit=True 保证每次查询都是独立事务，读到的始终是最新数据。
+    """
+    if not has_app_context():
+        return None
+    conn = getattr(g, '_req_db', None)
+    if conn is None:
+        conn = pymysql.connect(**DB_CONFIG, autocommit=True)
+        g._req_db = conn
+    return conn
+
+
+@app.teardown_appcontext
+def _close_request_db(exc):
+    conn = g.pop('_req_db', None) if has_app_context() else None
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def query(sql, args=(), one=False):
+    conn = _request_db()
+    if conn is not None:
+        return query_on(conn, sql, args, one)
     conn = get_db()
     try:
         cur = conn.cursor()
@@ -121,6 +161,28 @@ def education_stage(grade):
     if value.startswith(('七', '八', '九')):
         return 'senior'
     return 'primary'
+
+
+# 宠物等级经验线：C<500 / B<800 / A<1000 / S>=1000
+PET_LEVEL_LINES = [('S', 1000), ('A', 800), ('B', 500)]
+
+
+def pet_level_of(exp):
+    """按经验值换算宠物等级。"""
+    value = int(exp or 0)
+    for level, line in PET_LEVEL_LINES:
+        if value >= line:
+            return level
+    return 'C'
+
+
+def pet_level_next_exp(exp):
+    """升到下一等级所需的经验值；S 级已满时返回当前经验。"""
+    value = int(exp or 0)
+    for level, line in reversed(PET_LEVEL_LINES):
+        if value < line:
+            return line
+    return max(value, 1000)
 
 
 # ============ 简易 token 校验 ============
@@ -242,8 +304,10 @@ def auth_me():
 @login_required
 def student_dashboard():
     sid = request.login_user['id']
-    s = query('SELECT s.*, c.name class_name, c.grade class_grade FROM students s '
-              'LEFT JOIN classes c ON s.class_id=c.id WHERE s.id=%s', (sid,), one=True)
+    s = query('SELECT s.*, c.name class_name, c.grade class_grade, ss.nickname '
+              'FROM students s '
+              'LEFT JOIN classes c ON s.class_id=c.id '
+              'LEFT JOIN student_settings ss ON ss.student_id=s.id WHERE s.id=%s', (sid,), one=True)
     sp = query('SELECT sp.*, p.image_url pet_img, p.type pet_type FROM student_pets sp '
                'LEFT JOIN pets p ON sp.pet_id=p.id WHERE sp.student_id=%s AND sp.is_active=1',
                (sid,), one=True)
@@ -251,12 +315,13 @@ def student_dashboard():
                  (sid,), one=True)
     classmates = query(
         'SELECT s.id, s.name student_name, s.points, s.task_completion_rate progress, '
-        'sp.pet_level level, p.image_url pet_image, sp.pet_name '
+        'p.image_url pet_image, sp.pet_name '
         'FROM students s LEFT JOIN student_pets sp ON sp.student_id=s.id AND sp.is_active=1 '
         'LEFT JOIN pets p ON sp.pet_id=p.id '
-        'WHERE s.class_id=%s ORDER BY s.points DESC LIMIT 8', (s['class_id'],))
+        'WHERE s.class_id=%s ORDER BY s.points DESC LIMIT 20', (s['class_id'],))
     return jsonify({
         'studentName': s['name'], 'avatar': s.get('avatar') or '/images/avatars/dz.jpg',
+        'nickname': s.get('nickname') or '',
         'className': s.get('class_name') or '未分班',
         'grade': s.get('class_grade') or '',
         'educationStage': education_stage(s.get('class_grade')),
@@ -266,9 +331,52 @@ def student_dashboard():
         'completedTasks': s.get('task_completion_rate', 0),
         'classPets': [{'id': c['id'], 'studentName': c['student_name'],
                        'petName': c['pet_name'] or '小宠', 'petImage': c['pet_image'] or '/images/pets/dog1.jpg',
-                       'points': c['points'], 'level': c['level'] or 'B',
+                       'points': c['points'], 'level': pet_level_of(c['points']),
                        'progress': c['progress'] or 0} for c in classmates]
     })
+
+
+def _study_streak(days):
+    """由「有学习记录的日期列表（倒序）」算出当前连续学习天数。"""
+    if not days:
+        return 0
+    today = datetime.date.today()
+    if (today - days[0]).days > 1:
+        return 0
+    streak = 1
+    for i in range(1, len(days)):
+        if (days[i - 1] - days[i]).days == 1:
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def _pet_growth(sid, grade):
+    """宠物档案页要的成长汇总：口径与 /ai/learning-path 的 summary 保持一致。
+
+    只做四条聚合查询（复用请求连接），不再调用大模型，也不再拉整条学习路径。
+    """
+    mastered = query(
+        'SELECT COUNT(*) c FROM ('
+        '  SELECT lr.topic FROM learning_records lr '
+        "  JOIN ai_courses ac ON ac.title=lr.topic AND ac.grade_level=%s AND ac.status='published' "
+        '  WHERE lr.student_id=%s AND lr.topic IS NOT NULL '
+        "    AND ((lr.learn_type='quiz' AND lr.score=100) OR (lr.learn_type='programming' AND lr.score>=100)) "
+        '  GROUP BY lr.topic) t', (grade, sid), one=True)
+    best = query(
+        "SELECT MAX(score) m FROM learning_records WHERE student_id=%s AND learn_type='quiz' AND score IS NOT NULL",
+        (sid,), one=True)
+    books = query('SELECT COUNT(*) c FROM picture_books WHERE student_id=%s', (sid,), one=True)
+    day_rows = query(
+        'SELECT DISTINCT DATE(created_at) d FROM learning_records WHERE student_id=%s ORDER BY d DESC LIMIT 400',
+        (sid,))
+    return {
+        'masteredCount': int(mastered['c']) if mastered else 0,
+        'streakDays': _study_streak([r['d'] for r in day_rows] if day_rows else []),
+        'quizBest': int(best['m']) if best and best['m'] is not None else 0,
+        'bookMade': int(books['c']) if books else 0,
+    }
 
 
 @app.route('/api/student/mypet', methods=['GET'])
@@ -281,42 +389,19 @@ def student_mypet():
                'JOIN pets p ON sp.pet_id=p.id WHERE sp.student_id=%s AND sp.is_active=1', (sid,), one=True)
     rank = query('SELECT COUNT(*)+1 r FROM students WHERE points>(SELECT points FROM students WHERE id=%s)',
                  (sid,), one=True)
-    goods = query('SELECT id,name,image_url image,points_price price FROM point_goods WHERE is_active=1')
+    exp = (s['points'] if s else 0) or 0
     return jsonify({
         'pet': {'name': sp['pet_name'] if sp else '球球',
                 'type': sp['pet_img'] if sp else '/images/pets/dog1.jpg',
-                'level': (sp['pet_level'] if sp else 'B'),
-                'exp': sp['pet_exp'] if sp else 750, 'maxExp': 1000,
-                'health': 95, 'hunger': 80, 'happiness': 90,
+                'level': pet_level_of(exp),
+                'exp': exp, 'maxExp': pet_level_next_exp(exp),
                 'adoptDate': str(sp['obtained_at'])[:10] if sp else '2026-01-15'},
         'student': {'name': s['name'], 'avatar': s.get('avatar') or '/images/avatars/dz.jpg',
-                    'className': s.get('class_name') or '未分班', 'points': s['points'],
+                    'className': s.get('class_name') or '未分班', 'points': exp,
                     'completedTasks': s.get('task_completion_rate', 0),
                     'rank': rank['r'] if rank else 1},
-        'shopItems': [{'id': g['id'], 'name': g['name'], 'image': g['image'],
-                       'price': g['price'], 'exp': 20} for g in goods]
+        'growth': _pet_growth(sid, (s.get('grade_level') if s else '') or 'upper_primary')
     })
-
-
-@app.route('/api/student/shop', methods=['GET'])
-@login_required
-def student_shop():
-    goods = query('SELECT id,name,image_url image,points_price price FROM point_goods WHERE is_active=1')
-    return jsonify([{'id': g['id'], 'name': g['name'], 'image': g['image'],
-                     'price': g['price'], 'exp': 20} for g in goods])
-
-
-@app.route('/api/student/shop/buy', methods=['POST'])
-@login_required
-def student_shop_buy():
-    data = request.get_json(silent=True) or {}
-    sid = request.login_user['id']
-    g = query('SELECT * FROM point_goods WHERE id=%s', (data.get('itemId'),), one=True)
-    if not g:
-        return jsonify({'success': False, 'message': '商品不存在'}), 400
-    execute('UPDATE students SET points=points-%s WHERE id=%s AND points>=%s',
-            (g['points_price'], sid, g['points_price']))
-    return ok(message='购买成功')
 
 
 @app.route('/api/student/chat', methods=['GET'])
@@ -357,6 +442,9 @@ def student_chat_post():
     sp = query('SELECT pet_name FROM student_pets WHERE student_id=%s AND is_active=1', (sid,), one=True)
     grade_level = (s['grade_level'] if s and s['grade_level'] else 'upper_primary') or 'upper_primary'
     pet_name = sp['pet_name'] if sp else '球球'
+    # 设置页里填的「它怎么称呼你」直接进入宠物人设提示词
+    call_row = query('SELECT pet_call_name FROM student_settings WHERE student_id=%s', (sid,), one=True)
+    call_name = (call_row['pet_call_name'] if call_row else '') or ''
 
     # 当前课程上下文：学生点击课程后，AI围绕该课程知识点引导学习
     course_id = data.get('courseId') or 0
@@ -391,7 +479,8 @@ def student_chat_post():
     # 调用大模型
     assistant_name = llm_service.teacher_name(grade_level) if scene == 'learning' else pet_name
     adaptive = dialogue_guidance(sid, scene, grade_level, message)
-    reply = llm_service.chat(message, grade_level, history, assistant_name, course_context, scene=scene, adaptive=adaptive)
+    reply = llm_service.chat(message, grade_level, history, assistant_name, course_context,
+                             scene=scene, adaptive=adaptive, call_name=call_name)
     t = datetime.datetime.now().strftime('%H:%M')
 
     # 保存AI回复
@@ -401,28 +490,6 @@ def student_chat_post():
 
     return jsonify({'reply': reply, 'time': t, 'pet_name': pet_name, 'assistantName': assistant_name,
                     'userMsgId': user_msg_id, 'aiMsgId': ai_msg_id})
-
-
-@app.route('/api/student/diaries', methods=['GET'])
-@login_required
-def student_diaries_get():
-    sid = request.login_user['id']
-    recs = query('SELECT * FROM point_records WHERE student_id=%s ORDER BY created_at DESC LIMIT 7', (sid,))
-    point_history = [{'date': str(r['created_at'])[:10], 'points': r['points']} for r in recs]
-    return jsonify({
-        'moodEntries': learning_support.emotions(sid),
-        'goals': [{'id': 1, 'title': '每天背诵20个单词', 'completed': True, 'deadline': '2026-04-30'},
-                  {'id': 2, 'title': '完成本周周记', 'completed': False, 'deadline': '2026-05-05'}],
-        'achievements': [{'id': 1, 'title': '任务达人', 'icon': '/images/Student_Icons/TaskMaster.jpg',
-                          'description': '完成10个任务', 'unlocked': True}],
-        'pointHistory': point_history
-    })
-
-
-@app.route('/api/student/diaries', methods=['POST'])
-@login_required
-def student_diaries_post():
-    return ok(message='记录成功')
 
 
 @app.route('/api/student/emotions', methods=['GET'])
@@ -474,12 +541,12 @@ def student_classmates():
     cid = s['class_id'] if s else None
     rows = query(
         'SELECT s.id, s.name student_name, s.points, s.task_completion_rate progress, '
-        'sp.pet_level level, p.image_url pet_image, sp.pet_name '
+        'p.image_url pet_image, sp.pet_name '
         'FROM students s LEFT JOIN student_pets sp ON sp.student_id=s.id AND sp.is_active=1 '
         'LEFT JOIN pets p ON sp.pet_id=p.id WHERE s.class_id=%s ORDER BY s.points DESC', (cid,)) if cid else []
     return jsonify([{'id': r['id'], 'studentName': r['student_name'],
                      'petName': r['pet_name'] or '小宠', 'petImage': r['pet_image'] or '/images/pets/dog1.jpg',
-                     'points': r['points'], 'level': r['level'] or 'B', 'progress': r['progress'] or 0} for r in rows])
+                     'points': r['points'], 'level': pet_level_of(r['points']), 'progress': r['progress'] or 0} for r in rows])
 
 
 @app.route('/api/student/class-stats', methods=['GET'])
@@ -493,29 +560,577 @@ def student_class_stats():
                     'avgPoints': float(c['avg_points']) if c else 0, 'totalPoints': c['total_points'] if c else 0})
 
 
-@app.route('/api/student/pet-shop', methods=['GET'])
-@login_required
-def student_pet_shop():
-    pets = query('SELECT id, type name, image_url image FROM pets')
-    return jsonify([{'id': p['id'], 'name': p['name'], 'image': p['image'], 'price': 500} for p in pets])
-
-
-@app.route('/api/student/pet-shop/buy', methods=['POST'])
-@login_required
-def student_pet_shop_buy():
-    data = request.get_json(silent=True) or {}
-    sid = request.login_user['id']
-    execute('INSERT INTO student_pets(student_id,pet_id,pet_name,pet_exp,pet_level,is_active) '
-            'VALUES(%s,%s,%s,0,%s,0)', (sid, data.get('petId'), '新宠物', 'B'))
-    return ok(message='购买成功')
-
-
 @app.route('/api/student/points', methods=['GET'])
 @login_required
 def student_points():
     sid = request.login_user['id']
     recs = query('SELECT * FROM point_records WHERE student_id=%s ORDER BY created_at DESC LIMIT 7', (sid,))
     return jsonify([{'date': str(r['created_at'])[:10], 'points': r['points']} for r in recs])
+
+
+# ================================================================
+#  学生端「我的问题」：探究的起点（真表 inquiry_questions）
+#  一条问题卡 = 一句话问题 + 可选猜想 + 状态（还在想／已解决／先放着）+ 关联课程。
+#  证据计数不落库，读取时由「提问以来的对话、小试、编程提交」真实聚合。
+# ================================================================
+QUESTION_STATUS = {'open': '还在想', 'resolved': '已解决', 'parked': '先放着'}
+
+execute('''
+    CREATE TABLE IF NOT EXISTS inquiry_questions (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      student_id INT NOT NULL,
+      course_id INT NOT NULL DEFAULT 0,
+      course_title VARCHAR(200) NOT NULL DEFAULT '',
+      question VARCHAR(500) NOT NULL,
+      guess VARCHAR(500) NOT NULL DEFAULT '',
+      status ENUM('open','resolved','parked') NOT NULL DEFAULT 'open',
+      verify_score INT DEFAULT NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      resolved_at DATETIME DEFAULT NULL,
+      KEY idx_question_student (student_id, status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+''')
+
+# 证据计数口径：从提问那一刻起、到问题解决那一刻止（未解决则算到现在）
+_QUESTION_SELECT = (
+    'SELECT q.*, '
+    '(SELECT COUNT(*) FROM chat_history ch WHERE ch.student_id=q.student_id '
+    " AND ch.scene='learning' AND ch.role='user' AND ch.created_at>=q.created_at "
+    ' AND (q.resolved_at IS NULL OR ch.created_at<=q.resolved_at)) chat_count, '
+    '(SELECT COUNT(*) FROM learning_records lr WHERE lr.student_id=q.student_id '
+    " AND lr.learn_type='quiz' AND lr.created_at>=q.created_at "
+    ' AND (q.resolved_at IS NULL OR lr.created_at<=q.resolved_at)) quiz_count, '
+    '(SELECT COUNT(*) FROM programming_submissions ps WHERE ps.student_id=q.student_id '
+    ' AND ps.created_at>=q.created_at '
+    ' AND (q.resolved_at IS NULL OR ps.created_at<=q.resolved_at)) code_count '
+    'FROM inquiry_questions q'
+)
+
+
+def _question_out(r):
+    """统一的问题卡输出：状态用中文标签，证据是三个真实计数。"""
+    return {
+        'id': r['id'],
+        'question': r['question'],
+        'guess': r['guess'] or '',
+        'status': r['status'],
+        'statusLabel': QUESTION_STATUS.get(r['status'], '还在想'),
+        'courseId': int(r['course_id'] or 0),
+        'courseTitle': r['course_title'] or '',
+        'createdAt': str(r['created_at'])[:16] if r['created_at'] else '',
+        'resolvedAt': str(r['resolved_at'])[:16] if r['resolved_at'] else '',
+        'verifyScore': r['verify_score'],
+        'evidence': {
+            'chat': int(r.get('chat_count') or 0),
+            'quiz': int(r.get('quiz_count') or 0),
+            'programming': int(r.get('code_count') or 0),
+        },
+    }
+
+
+def _course_title_of(course_id):
+    if not course_id:
+        return ''
+    row = query('SELECT title FROM ai_courses WHERE id=%s', (course_id,), one=True)
+    return (row['title'] if row else '') or ''
+
+
+@app.route('/api/student/inquiry/questions', methods=['GET'])
+@login_required
+def inquiry_questions_list():
+    if request.login_user['role'] != 'student':
+        return jsonify(message='仅学生可查看'), 403
+    sid = request.login_user['id']
+    sql = _QUESTION_SELECT + ' WHERE q.student_id=%s'
+    args = [sid]
+    status = (request.args.get('status') or '').strip()
+    if status in QUESTION_STATUS:
+        sql += ' AND q.status=%s'
+        args.append(status)
+    course_id = request.args.get('courseId')
+    if course_id and str(course_id).isdigit():
+        sql += ' AND q.course_id=%s'
+        args.append(int(course_id))
+    sql += ' ORDER BY q.id DESC LIMIT 100'
+    rows = query(sql, tuple(args)) or []
+    counts = {k: 0 for k in QUESTION_STATUS}
+    for r in query('SELECT status, COUNT(*) c FROM inquiry_questions WHERE student_id=%s '
+                   'GROUP BY status', (sid,)) or []:
+        counts[r['status']] = int(r['c'])
+    return jsonify({'questions': [_question_out(r) for r in rows], 'counts': counts})
+
+
+@app.route('/api/student/inquiry/questions', methods=['POST'])
+@login_required
+def inquiry_questions_create():
+    if request.login_user['role'] != 'student':
+        return jsonify(message='仅学生可提问'), 403
+    sid = request.login_user['id']
+    data = request.get_json(silent=True) or {}
+    question = re.sub(r'\s+', ' ', str(data.get('question') or '')).strip()
+    guess = re.sub(r'\s+', ' ', str(data.get('guess') or '')).strip()
+    if len(question) < 6:
+        return jsonify({'success': False, 'message': '问题写清楚一点：至少 6 个字'}), 400
+    if len(question) > 200:
+        return jsonify({'success': False, 'message': '问题太长了，控制在 200 字以内'}), 400
+    if len(guess) > 200:
+        return jsonify({'success': False, 'message': '猜想控制在 200 字以内'}), 400
+    course_id = data.get('courseId')
+    course_id = int(course_id) if isinstance(course_id, int) or (
+        isinstance(course_id, str) and course_id.isdigit()) else 0
+    title = _course_title_of(course_id) or str(data.get('courseTitle') or '')[:200]
+    qid = execute_return_id(
+        'INSERT INTO inquiry_questions(student_id,course_id,course_title,question,guess) '
+        'VALUES(%s,%s,%s,%s,%s)', (sid, course_id, title, question, guess))
+    row = query(_QUESTION_SELECT + ' WHERE q.id=%s', (qid,), one=True)
+    return jsonify({'success': True, 'question': _question_out(row)})
+
+
+@app.route('/api/student/inquiry/questions/<int:qid>', methods=['PUT'])
+@login_required
+def inquiry_questions_update(qid):
+    if request.login_user['role'] != 'student':
+        return jsonify(message='仅学生可修改'), 403
+    sid = request.login_user['id']
+    row = query('SELECT * FROM inquiry_questions WHERE id=%s AND student_id=%s', (qid, sid), one=True)
+    if not row:
+        return jsonify({'success': False, 'message': '问题不存在'}), 404
+    data = request.get_json(silent=True) or {}
+    fields, args = [], []
+    status = data.get('status')
+    if status is not None:
+        if status not in QUESTION_STATUS:
+            return jsonify({'success': False, 'message': '状态只能是 还在想／已解决／先放着'}), 400
+        fields.append('status=%s')
+        args.append(status)
+        # 已解决时记录解决时间；退回「还在想／先放着」时清空，保证时间线不出现假解决
+        if status == 'resolved':
+            fields.append('resolved_at=NOW()')
+        else:
+            fields.append('resolved_at=NULL')
+    guess = data.get('guess')
+    if guess is not None:
+        guess = re.sub(r'\s+', ' ', str(guess)).strip()
+        if len(guess) > 200:
+            return jsonify({'success': False, 'message': '猜想控制在 200 字以内'}), 400
+        fields.append('guess=%s')
+        args.append(guess)
+    if not fields:
+        return jsonify({'success': False, 'message': '没有要修改的内容'}), 400
+    args.append(qid)
+    execute('UPDATE inquiry_questions SET ' + ','.join(fields) + ' WHERE id=%s', tuple(args))
+    updated = query(_QUESTION_SELECT + ' WHERE q.id=%s', (qid,), one=True)
+    return jsonify({'success': True, 'question': _question_out(updated)})
+
+
+@app.route('/api/student/inquiry/questions/<int:qid>/verify', methods=['POST'])
+@login_required
+def inquiry_question_verify(qid):
+    """「我明白了」之后的验证小测：先生成 1–2 题，交卷后把分数与解决状态一起落库。
+
+    - 生成阶段（不带 questions）：按问题原文出题，不写学习记录；
+    - 提交阶段（带 questions/answers）：本地批改、写 learning_records、
+      把问题标为已解决并记下 verify_score。
+    """
+    if request.login_user['role'] != 'student':
+        return jsonify(message='仅学生可验证'), 403
+    sid = request.login_user['id']
+    row = query('SELECT * FROM inquiry_questions WHERE id=%s AND student_id=%s', (qid, sid), one=True)
+    if not row:
+        return jsonify({'success': False, 'message': '问题不存在'}), 404
+    s = query('SELECT grade_level FROM students WHERE id=%s', (sid,), one=True)
+    grade = (s['grade_level'] if s and s['grade_level'] else 'upper_primary') or 'upper_primary'
+    data = request.get_json(silent=True) or {}
+    topic = (row['course_title'] or row['question'])[:40]
+
+    questions = data.get('questions')
+    if not isinstance(questions, list) or not questions:
+        generated = llm_service.generate_quiz(topic, grade, 2)
+        if not isinstance(generated, list) or not generated or any(
+                not isinstance(q, dict) or '生成失败' in str(q.get('question', '')) for q in generated):
+            return jsonify({'success': False,
+                            'message': '验证小测暂时生成不出题目，可以先去云笺小试自测一次。'}), 503
+        return jsonify({'success': True, 'questions': generated, 'topic': topic})
+
+    answers = data.get('answers', [])
+    if not isinstance(answers, list) or any(
+            not isinstance(q, dict) or not isinstance(q.get('options'), list)
+            or type(q.get('answer')) is not int or not 0 <= q['answer'] < len(q['options'])
+            for q in questions):
+        return jsonify({'success': False, 'message': '请提交有效的验证题目'}), 400
+    result = llm_service.grade_quiz(questions, answers)
+    # 验证成绩计入学习记录（与云笺小试同一张表、同一口径），学习路径会看到这次小试
+    execute('INSERT INTO learning_records(student_id,course_id,topic,learn_type,score) '
+            'VALUES(%s,%s,%s,%s,%s)',
+            (sid, int(row['course_id'] or 0), topic, 'quiz', result['score']))
+    if result['score'] >= 60:
+        execute("UPDATE inquiry_questions SET status='resolved', resolved_at=NOW(), "
+                'verify_score=%s WHERE id=%s AND student_id=%s', (result['score'], qid, sid))
+    else:
+        execute('UPDATE inquiry_questions SET verify_score=%s WHERE id=%s AND student_id=%s',
+                (result['score'], qid, sid))
+    updated = query(_QUESTION_SELECT + ' WHERE q.id=%s', (qid,), one=True)
+    result.update({'success': True, 'topic': topic, 'question': _question_out(updated)})
+    return jsonify(result)
+
+
+# ================================================================
+#  学生端「研习档案」：只读聚合已有表，不新增写入
+#  时间线 = 问题 + 资料（课程图册）+ 对话 + 测验 + 编程提交 + 心情
+# ================================================================
+ARCHIVE_TYPE_LABELS = {
+    'question': '提出问题', 'guess': '写下猜想', 'resolved': '问题解决',
+    'material': '看资料', 'chat': '问 AI', 'quiz': '做小试',
+    'programming': '跑代码', 'mood': '记心情',
+}
+
+
+@app.route('/api/student/inquiry/archive', methods=['GET'])
+@login_required
+def inquiry_archive():
+    sid = request.login_user['id']
+    s = query('SELECT grade_level FROM students WHERE id=%s', (sid,), one=True)
+    grade = (s['grade_level'] if s and s['grade_level'] else 'upper_primary') or 'upper_primary'
+    timeline = []
+
+    def add(kind, title, detail, at, link):
+        if not at:
+            return
+        timeline.append({
+            'type': kind, 'typeLabel': ARCHIVE_TYPE_LABELS.get(kind, '记录'),
+            'title': title or '', 'detail': (detail or '')[:120],
+            'at': str(at)[:16], 'link': link,
+        })
+
+    # 1) 问题卡：提出与解决各算一条
+    question_rows = query(
+        'SELECT id, question, guess, course_title, status, verify_score, created_at, resolved_at '
+        'FROM inquiry_questions WHERE student_id=%s ORDER BY id DESC LIMIT 40', (sid,)) or []
+    for q in question_rows:
+        add('question', q['question'], q['course_title'] or '', q['created_at'], '/student/questions')
+        if q['guess']:
+            add('guess', '我猜：' + q['guess'], q['question'], q['created_at'], '/student/questions')
+        if q['resolved_at']:
+            detail = '验证小测 ' + str(q['verify_score']) + ' 分' if q['verify_score'] is not None else '已标记解决'
+            add('resolved', q['question'], detail, q['resolved_at'], '/student/questions')
+
+    # 2) 学习记录：小试 / 图册 / 编程 / 其他类型（learning_records 真实表）
+    for r in query('SELECT topic, learn_type, score, created_at FROM learning_records '
+                   'WHERE student_id=%s ORDER BY id DESC LIMIT 40', (sid,)) or []:
+        kind = 'quiz' if r['learn_type'] == 'quiz' else (
+            'programming' if r['learn_type'] == 'programming' else 'material')
+        label = r['topic'] or '未记录主题'
+        detail = ''
+        if r['learn_type'] == 'quiz' and r['score'] is not None:
+            detail = f'{r["score"]} 分'
+        elif r['learn_type'] == 'programming':
+            detail = '题目全部通过'
+        add(kind, label, detail, r['created_at'], '/student/ai-learning')
+
+    # 3) 编程提交：只取「全部通过」的那一次，避免同一题刷出多行
+    for p in query('SELECT course_title, task_title, passed, total, all_passed, created_at '
+                   'FROM programming_submissions WHERE student_id=%s AND all_passed=1 '
+                   'ORDER BY id DESC LIMIT 15', (sid,)) or []:
+        add('programming', p['task_title'] or p['course_title'] or '编程练习',
+            f'{p["passed"]}/{p["total"]} 通过', p['created_at'], '/student/ai-learning')
+
+    # 4) 对话：只取学生自己说的话（scene=learning），AI 回复不进时间线
+    for c in query("SELECT content, created_at FROM chat_history WHERE student_id=%s "
+                   "AND scene='learning' AND role='user' ORDER BY id DESC LIMIT 20", (sid,)) or []:
+        add('chat', (c['content'] or '')[:60], '', c['created_at'], '/student/ai-learning')
+
+    # 5) 心情
+    for m in query('SELECT emotion_date, mood, note FROM student_emotions WHERE student_id=%s '
+                   'ORDER BY emotion_date DESC LIMIT 20', (sid,)) or []:
+        mood = (m['mood'] or '').split('/')[-1].split('.')[0]
+        add('mood', f'心情：{mood or "已记录"}', m['note'] or '', m['emotion_date'], '/student/growth-diary')
+
+    timeline.sort(key=lambda x: x['at'], reverse=True)
+    timeline = timeline[:60]
+
+    # ---- 六步完成度：每步都有可核验的判据，全部来自上面的真实表 ----
+    question_count = len(question_rows)
+    guess_count = len([q for q in question_rows if q['guess']])
+    resolved_count = len([q for q in question_rows if q['status'] == 'resolved'])
+    quiz_rows = query("SELECT COUNT(*) c FROM learning_records WHERE student_id=%s AND learn_type='quiz'",
+                      (sid,), one=True)
+    quiz_count = int(quiz_rows['c']) if quiz_rows else 0
+    code_rows = query('SELECT COUNT(*) c FROM programming_submissions WHERE student_id=%s', (sid,), one=True)
+    code_count = int(code_rows['c']) if code_rows else 0
+    book_rows = query("SELECT COUNT(*) c FROM learning_records WHERE student_id=%s AND learn_type='book'",
+                      (sid,), one=True)
+    book_count = int(book_rows['c']) if book_rows else 0
+    rating_rows = query('SELECT COUNT(*) c FROM quiz_difficulty_ratings WHERE student_id=%s', (sid,), one=True)
+    rating_count = int(rating_rows['c']) if rating_rows else 0
+    mood_rows = query('SELECT COUNT(*) c FROM student_emotions WHERE student_id=%s', (sid,), one=True)
+    mood_count = int(mood_rows['c']) if mood_rows else 0
+
+    steps = [
+        {'key': 'ask', 'label': '提出问题', 'done': question_count > 0,
+         'hint': f'已提出 {question_count} 个问题' if question_count else '去「我的问题」写下第一个问题'},
+        {'key': 'guess', 'label': '作出猜想', 'done': guess_count > 0,
+         'hint': f'{guess_count} 个问题写了猜想' if guess_count else '问题卡里可以补一句「我猜…」'},
+        {'key': 'plan', 'label': '制定计划', 'done': quiz_count > 0 or code_count > 0,
+         'hint': '动手一次就算有计划' if (quiz_count or code_count) else '先决定用做题还是跑代码去验证'},
+        {'key': 'practice', 'label': '探究实践', 'done': (quiz_count + code_count + book_count) > 0,
+         'hint': f'小试 {quiz_count} 次 · 编程 {code_count} 次 · 图册 {book_count} 次'},
+        {'key': 'output', 'label': '形成成果', 'done': resolved_count > 0,
+         'hint': f'{resolved_count} 个问题已验证解决' if resolved_count else '问题验证通过后这里会点亮'},
+        {'key': 'reflect', 'label': '反思回顾', 'done': (rating_count + mood_count) > 0,
+         'hint': f'难度自评 {rating_count} 次 · 心情记录 {mood_count} 天'},
+    ]
+
+    kind_counts = {}
+    for item in timeline:
+        kind_counts[item['type']] = kind_counts.get(item['type'], 0) + 1
+    return jsonify({
+        'timeline': timeline,
+        'steps': steps,
+        'doneSteps': len([s for s in steps if s['done']]),
+        'summary': {
+            'questionCount': question_count,
+            'resolvedCount': resolved_count,
+            'guessCount': guess_count,
+            'quizCount': quiz_count,
+            'programmingCount': code_count,
+            'materialCount': book_count,
+            'moodDays': mood_count,
+            'itemCount': len(timeline),
+        },
+        'typeCounts': kind_counts,
+        'grade': grade,
+    })
+
+
+# ================================================================
+#  学生端「设置」：个人资料、登录密码、宠物称呼、学习偏好
+#  说明：全部真实落库（students / student_pets / student_settings），
+#        每次保存后都从数据库重新读一遍再返回，前端展示的是回读结果。
+#        经验、等级、学习记录由系统自动计算，不在设置页里改（见「我的宠物」）。
+# ================================================================
+APP_VERSION = '1.0.0'
+
+# 条款版本与家长知情同意模块共用同一份常量，避免两边版本号漂移
+from guardian_consent import TERMS_VERSION as CONSENT_TERMS_VERSION
+
+# 可选的预设头像（public/images/avatars 下的素材）
+AVATAR_OPTIONS = [
+    '/images/avatars/dz.jpg', '/images/avatars/hx.jpg', '/images/avatars/jsj.jpg',
+    '/images/avatars/kg.jpg', '/images/avatars/zw.jpg',
+]
+
+DAILY_GOAL_MIN, DAILY_GOAL_MAX = 1, 12
+DEFAULT_PET_IMAGE = '/images/pets/dog1.jpg'
+
+
+def _ensure_student_settings():
+    """建表；IF NOT EXISTS 可重复执行，不改动任何已有业务表。"""
+    execute('''
+        CREATE TABLE IF NOT EXISTS student_settings (
+          student_id BIGINT NOT NULL PRIMARY KEY COMMENT '学生ID',
+          nickname VARCHAR(30) NOT NULL DEFAULT '' COMMENT '学生自己起的昵称，为空时显示真实姓名',
+          pet_birthday DATE DEFAULT NULL COMMENT '宠物生日（个性化纪念日，可空）',
+          pet_call_name VARCHAR(20) NOT NULL DEFAULT '' COMMENT '宠物在对话里怎么称呼学生',
+          daily_goal TINYINT UNSIGNED NOT NULL DEFAULT 3 COMMENT '每日学习目标（件）',
+          reminder_enabled TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否开启站内学习提醒',
+          remind_start CHAR(5) NOT NULL DEFAULT '19:00' COMMENT '提醒时段开始 HH:MM',
+          remind_end CHAR(5) NOT NULL DEFAULT '21:00' COMMENT '提醒时段结束 HH:MM',
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          CONSTRAINT fk_student_settings_student FOREIGN KEY (student_id) REFERENCES students (id)
+            ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='学生端设置（个性称呼与学习偏好）'
+    ''')
+
+
+_ensure_student_settings()
+
+
+def _settings_row(sid):
+    """取某学生的设置行，没有就按默认值建一行（首次进入设置页时自动创建）。"""
+    row = query('SELECT * FROM student_settings WHERE student_id=%s', (sid,), one=True)
+    if row:
+        return row
+    try:
+        execute('INSERT INTO student_settings(student_id) VALUES(%s)', (sid,))
+    except Exception:
+        pass  # 并发插入时忽略主键冲突，下面重新读即可
+    return query('SELECT * FROM student_settings WHERE student_id=%s', (sid,), one=True)
+
+
+def _settings_payload(sid):
+    """设置页需要的全部数据：每次保存后都由这里重新读库生成回读结果。"""
+    s = query('SELECT s.id, s.name, s.student_no, s.avatar, s.email, s.phone, '
+              'c.name class_name, c.grade class_grade FROM students s '
+              'LEFT JOIN classes c ON c.id=s.class_id WHERE s.id=%s', (sid,), one=True)
+    if not s:
+        return None
+    st = _settings_row(sid) or {}
+    sp = query('SELECT sp.pet_id, sp.pet_name, p.image_url pet_image, p.type pet_type '
+               'FROM student_pets sp LEFT JOIN pets p ON p.id=sp.pet_id '
+               'WHERE sp.student_id=%s AND sp.is_active=1', (sid,), one=True)
+    today = query('SELECT COUNT(*) c FROM learning_records WHERE student_id=%s '
+                  "AND DATE(created_at)=CURDATE()", (sid,), one=True)
+    goal = int(st.get('daily_goal') or 3)
+    return {
+        'profile': {
+            'name': s['name'], 'nickname': st.get('nickname') or '',
+            'studentNo': s['student_no'], 'avatar': s['avatar'] or AVATAR_OPTIONS[0],
+            'email': s['email'] or '', 'phone': s['phone'] or '',
+            'className': s.get('class_name') or '未分班',
+            'grade': s.get('class_grade') or '',
+        },
+        'partner': {
+            'petId': sp['pet_id'] if sp else None,
+            'petName': (sp['pet_name'] if sp else '') or '',
+            'petImage': (sp['pet_image'] if sp else '') or DEFAULT_PET_IMAGE,
+            'petType': (sp['pet_type'] if sp else '') or '',
+            'birthday': str(st['pet_birthday'])[:10] if st.get('pet_birthday') else '',
+            'callName': st.get('pet_call_name') or '',
+        },
+        'preferences': {
+            'dailyGoal': goal,
+            'reminderEnabled': bool(st.get('reminder_enabled', 1)),
+            'remindStart': st.get('remind_start') or '19:00',
+            'remindEnd': st.get('remind_end') or '21:00',
+        },
+        'progress': {
+            'todayCount': int(today['c']) if today else 0,
+            'dailyGoal': goal,
+        },
+        'avatarOptions': AVATAR_OPTIONS,
+        'petOptions': [{'id': r['id'], 'image': r['image_url'], 'type': r['type']}
+                       for r in query('SELECT id, type, image_url FROM pets ORDER BY id')],
+        'usageLimitMinutes': 180,
+        'meta': {
+            'version': APP_VERSION,
+            'termsVersion': CONSENT_TERMS_VERSION,
+        },
+    }
+
+
+def _settings_error(message):
+    return jsonify({'success': False, 'message': message}), 400
+
+
+@app.route('/api/student/settings', methods=['GET'])
+@login_required
+def student_settings_get():
+    if request.login_user['role'] != 'student':
+        return jsonify({'success': False, 'message': '仅学生账号可以打开学生端设置'}), 403
+    data = _settings_payload(request.login_user['id'])
+    if not data:
+        return jsonify({'success': False, 'message': '学生不存在'}), 404
+    return jsonify(data)
+
+
+@app.route('/api/student/settings/profile', methods=['PUT'])
+@login_required
+def student_settings_profile_save():
+    """昵称改动只影响学生自己的界面；姓名、班级以学校档案为准，这里不给改。"""
+    sid = request.login_user['id']
+    data = request.get_json(silent=True) or {}
+    nickname = (data.get('nickname') or '').strip()
+    avatar = (data.get('avatar') or '').strip()
+    email = (data.get('email') or '').strip()
+    phone = (data.get('phone') or '').strip()
+    if not 1 <= len(nickname) <= 12:
+        return _settings_error('昵称请填 1-12 个字')
+    if avatar not in AVATAR_OPTIONS:
+        return _settings_error('请从给出的头像里选一个')
+    if email and not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
+        return _settings_error('邮箱格式看起来不对，请检查一下')
+    if phone and not re.fullmatch(r'1\d{10}', phone):
+        return _settings_error('手机号需要是 11 位数字')
+    execute('UPDATE students SET avatar=%s, email=%s, phone=%s WHERE id=%s',
+            (avatar, email or None, phone or None, sid))
+    _settings_row(sid)
+    execute('UPDATE student_settings SET nickname=%s WHERE student_id=%s', (nickname, sid))
+    return jsonify({'success': True, 'message': '资料已保存到服务器',
+                    'profile': _settings_payload(sid)['profile']})
+
+
+@app.route('/api/student/settings/password', methods=['POST'])
+@login_required
+def student_settings_password_save():
+    sid = request.login_user['id']
+    data = request.get_json(silent=True) or {}
+    old = data.get('oldPassword') or ''
+    new = data.get('newPassword') or ''
+    if not old or not new:
+        return _settings_error('请填写当前密码和新密码')
+    row = query('SELECT password FROM students WHERE id=%s', (sid,), one=True)
+    if not row or md5(old) != row['password']:
+        return _settings_error('当前密码不正确')
+    if not 6 <= len(new) <= 20:
+        return _settings_error('新密码请设置 6-20 位')
+    if new == old:
+        return _settings_error('新密码不能和当前密码相同')
+    execute('UPDATE students SET password=%s WHERE id=%s', (md5(new), sid))
+    return jsonify({'success': True, 'message': '密码已更新，下次登录请使用新密码'})
+
+
+@app.route('/api/student/settings/partner', methods=['PUT'])
+@login_required
+def student_settings_partner_save():
+    sid = request.login_user['id']
+    data = request.get_json(silent=True) or {}
+    pet_name = (data.get('petName') or '').strip()
+    call_name = (data.get('callName') or '').strip()
+    birthday = (data.get('birthday') or '').strip()
+    pet_id = data.get('petId')
+    if not 1 <= len(pet_name) <= 12:
+        return _settings_error('宠物称呼请填 1-12 个字')
+    if len(call_name) > 10:
+        return _settings_error('它对你的称呼请控制在 10 个字以内')
+    pet = query('SELECT id FROM pets WHERE id=%s', (pet_id,), one=True) if pet_id else None
+    if not pet:
+        return _settings_error('请选择一个宠物形象')
+    if birthday:
+        try:
+            day = datetime.date.fromisoformat(birthday)
+        except ValueError:
+            return _settings_error('生日格式应为 2026-01-01')
+        if day > datetime.date.today():
+            return _settings_error('生日不能填未来的日期')
+    sp = query('SELECT id FROM student_pets WHERE student_id=%s AND is_active=1', (sid,), one=True)
+    if not sp:
+        return _settings_error('还没有领养宠物，暂时不能改宠物资料')
+    execute('UPDATE student_pets SET pet_name=%s, pet_id=%s WHERE id=%s',
+            (pet_name, pet['id'], sp['id']))
+    _settings_row(sid)
+    execute('UPDATE student_settings SET pet_birthday=%s, pet_call_name=%s WHERE student_id=%s',
+            (birthday or None, call_name, sid))
+    return jsonify({'success': True, 'message': '伙伴资料已保存到服务器',
+                    'partner': _settings_payload(sid)['partner']})
+
+
+@app.route('/api/student/settings/preferences', methods=['PUT'])
+@login_required
+def student_settings_preferences_save():
+    sid = request.login_user['id']
+    data = request.get_json(silent=True) or {}
+    try:
+        goal = int(data.get('dailyGoal'))
+    except (TypeError, ValueError):
+        return _settings_error('每日目标请填数字')
+    if not DAILY_GOAL_MIN <= goal <= DAILY_GOAL_MAX:
+        return _settings_error(f'每日目标请设置在 {DAILY_GOAL_MIN}-{DAILY_GOAL_MAX} 件之间')
+    start = (data.get('remindStart') or '').strip()
+    end = (data.get('remindEnd') or '').strip()
+    for value in (start, end):
+        if not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', value):
+            return _settings_error('提醒时段请用 19:00 这样的格式')
+    if start >= end:
+        return _settings_error('提醒结束时间要晚于开始时间')
+    enabled = 1 if data.get('reminderEnabled') else 0
+    _settings_row(sid)
+    execute('UPDATE student_settings SET daily_goal=%s, reminder_enabled=%s, '
+            'remind_start=%s, remind_end=%s WHERE student_id=%s',
+            (goal, enabled, start, end, sid))
+    payload = _settings_payload(sid)
+    return jsonify({'success': True, 'message': '学习偏好已保存到服务器',
+                    'preferences': payload['preferences'], 'progress': payload['progress']})
 
 
 # ================================================================
@@ -531,29 +1146,139 @@ def _teacher_classes(tid):
         return []
 
 
+LEARN_TYPE_LABELS = {'quiz': '小试', 'material': '资料学习', 'code': '编程练习',
+                     'chat': 'AI 对话', 'read': '阅读', 'video': '视频学习'}
+
+
+def _learn_type_label(value):
+    return LEARN_TYPE_LABELS.get(value or '', 'AI 研习')
+
+
 @app.route('/api/teacher/dashboard', methods=['GET'])
 @login_required
 def teacher_dashboard():
+    """教师工作台：除异常名单外，其余指标全部按真实数据聚合，不使用随机数或写死常量。"""
     tid = request.login_user['id']
     cids = _teacher_classes(tid)
-    placeholders = ','.join(['%s'] * len(cids)) if cids else '0'
-    stu_cnt = query(f'SELECT COUNT(*) c FROM students WHERE class_id IN ({placeholders})', tuple(cids), one=True)
-    classes = query(f'SELECT * FROM classes WHERE id IN ({placeholders})', tuple(cids)) if cids else []
+    empty = {
+        'stats': {'studentCount': 0, 'classCount': 0, 'activeTask': 0, 'moodFocus': 0},
+        'abnormalStudents': [],
+        'mood': {'good': 0, 'focus': 0, 'none': 0},
+        'weekTrend': [],
+        'recentActivities': [],
+        'pointsSummary': {'add': 0, 'sub': 0, 'total': 0},
+        'tasks': [],
+        'classes': [],
+        'activities': [],
+    }
+    if not cids:
+        return jsonify(empty)
+
+    ph = ','.join(['%s'] * len(cids))
+    args = tuple(cids)
+    stu_cnt = query(f'SELECT COUNT(*) c FROM students WHERE class_id IN ({ph})', args, one=True)
+    classes = query(
+        f'SELECT c.id, c.name, c.total_points, COUNT(s.id) student_count, '
+        f'AVG(s.task_completion_rate) avg_completion '
+        f'FROM classes c LEFT JOIN students s ON s.class_id=c.id '
+        f'WHERE c.id IN ({ph}) GROUP BY c.id, c.name, c.total_points ORDER BY c.id', args)
     abnormal = query(f'SELECT a.*, s.name student_name, c.name class_name FROM abnormal_students a '
                      f'JOIN students s ON a.student_id=s.id JOIN classes c ON s.class_id=c.id '
                      f'WHERE a.teacher_id=%s ORDER BY a.id DESC LIMIT 5', (tid,))
+
+    # ---- 情绪状态：按 students.mood_status 的真实分布 ----
+    mood = {'good': 0, 'focus': 0, 'none': 0}
+    for r in query(f'SELECT mood_status status, COUNT(*) c FROM students '
+                   f'WHERE class_id IN ({ph}) GROUP BY mood_status', args) or []:
+        status = (r['status'] or '').strip()
+        count = int(r['c'] or 0)
+        if not status:
+            mood['none'] += count
+        elif status in ('良好', '积极'):
+            mood['good'] += count
+        else:
+            mood['focus'] += count
+
+    # ---- 近 7 天 AI 研习记录：learning_records 的日聚合 ----
+    today = datetime.date.today()
+    since = today - datetime.timedelta(days=6)
+    raw_trend = {str(r['d']): int(r['n'] or 0) for r in query(
+        f'SELECT DATE(lr.created_at) d, COUNT(*) n FROM learning_records lr '
+        f'JOIN students s ON s.id=lr.student_id '
+        f'WHERE s.class_id IN ({ph}) AND lr.created_at >= %s GROUP BY DATE(lr.created_at)',
+        args + (since,)) or []}
+    week_trend = []
+    for i in range(6, -1, -1):
+        day = today - datetime.timedelta(days=i)
+        week_trend.append({'label': day.strftime('%m-%d'), 'value': raw_trend.get(str(day), 0)})
+
+    active_tasks = query(
+        f"SELECT t.name, t.deadline, t.completion_rate, c.name class_name FROM tasks t "
+        f"JOIN classes c ON c.id=t.class_id WHERE t.class_id IN ({ph}) AND t.status='active' "
+        f'ORDER BY t.deadline ASC, t.id ASC', args) or []
+    point_rows = query(
+        f'SELECT s.name, pr.points, pr.reason, pr.created_at FROM point_records pr '
+        f'JOIN students s ON s.id=pr.student_id WHERE s.class_id IN ({ph}) '
+        f'ORDER BY pr.id DESC LIMIT 4', args) or []
+    point_sum = query(
+        f'SELECT SUM(CASE WHEN pr.points>0 THEN pr.points ELSE 0 END) add_points, '
+        f'SUM(CASE WHEN pr.points<0 THEN -pr.points ELSE 0 END) sub_points, COUNT(*) total '
+        f'FROM point_records pr JOIN students s ON s.id=pr.student_id '
+        f'WHERE s.class_id IN ({ph})', args, one=True) or {}
+    learn_rows = query(
+        f'SELECT s.name, lr.topic, lr.learn_type, lr.created_at FROM learning_records lr '
+        f'JOIN students s ON s.id=lr.student_id WHERE s.class_id IN ({ph}) '
+        f'ORDER BY lr.id DESC LIMIT 10', args) or []
+    activities, seen_activity = [], set()
+    for r in learn_rows:
+        action = _learn_type_label(r['learn_type']) + (f" · {r['topic']}" if r['topic'] else '')
+        key = (r['name'], action, fmt_time_short(r['created_at']))
+        if key in seen_activity:
+            continue
+        seen_activity.add(key)
+        activities.append({'author': r['name'], 'action': action, 'time': fmt_time_short(r['created_at'])})
+        if len(activities) >= 5:
+            break
+
     return jsonify({
         'stats': {'studentCount': stu_cnt['c'] if stu_cnt else 0, 'classCount': len(cids),
-                  'todayTask': 5, 'noticeCount': 2},
+                  'activeTask': len(active_tasks), 'moodFocus': mood['focus']},
         'abnormalStudents': [{'id': a['id'], 'name': a['student_name'], 'class': a['class_name'],
                               'type': a['abnormal_type'], 'date': str(a['detected_date'])} for a in abnormal],
-        'weekTrend': [{'label': d, 'value': random.randint(60, 95)} for d in ['一', '二', '三', '四', '五', '六', '日']],
-        'recentActivities': [{'name': '李小红 - 课堂积极发言', 'points': 5}],
-        'schedule': [{'time': '08:00', 'title': '语文课 · 一年级1班', 'desc': '第1-2节'}],
-        'classes': [{'id': c['id'], 'name': c['name'], 'studentCount': c['student_count'],
-                     'attendence': 96, 'totalPoints': c['total_points']} for c in classes],
-        'activities': [{'author': '系统', 'action': '发布了新公告', 'avatar': '', 'time': '2小时前'}]
+        'mood': mood,
+        'weekTrend': week_trend,
+        'recentActivities': [{'name': f"{r['name']} · {r['reason'] or '经验变动'}",
+                              'points': int(r['points'] or 0)} for r in point_rows],
+        'pointsSummary': {'add': int(point_sum.get('add_points') or 0),
+                          'sub': int(point_sum.get('sub_points') or 0),
+                          'total': int(point_sum.get('total') or 0)},
+        'tasks': [{'name': t['name'], 'className': t['class_name'],
+                   'deadline': str(t['deadline']) if t['deadline'] else '',
+                   'completion': int(t['completion_rate'] or 0)} for t in active_tasks],
+        'classes': [{'id': c['id'], 'name': c['name'], 'studentCount': int(c['student_count'] or 0),
+                     'completion': round(float(c['avg_completion'] or 0)),
+                     'totalPoints': c['total_points'] or 0} for c in classes],
+        'activities': activities,
     })
+
+
+def _class_group_names(cids):
+    """按班级把 study_groups 顺序编号成「第 N 组」，与角色网络的叫法保持一致。"""
+    if not cids:
+        return {}
+    ph = ','.join(['%s'] * len(cids))
+    names, counter = {}, {}
+    for g in query(f'SELECT id, class_id FROM study_groups WHERE class_id IN ({ph}) '
+                   f'ORDER BY class_id, id', tuple(cids)) or []:
+        counter[g['class_id']] = counter.get(g['class_id'], 0) + 1
+        names[g['id']] = f"第 {counter[g['class_id']]} 组"
+    return names
+
+
+def _mood_score(value):
+    """mood_index 历史数据里既有 1-5 分制也有 0-100 分制，统一换算成百分比。"""
+    score = int(value or 0)
+    return min(score * 20, 100) if score <= 5 else min(score, 100)
 
 
 @app.route('/api/teacher/points', methods=['GET'])
@@ -562,18 +1287,18 @@ def teacher_points():
     tid = request.login_user['id']
     cids = _teacher_classes(tid)
     placeholders = ','.join(['%s'] * len(cids)) if cids else '0'
-    rows = query(f'SELECT s.*, c.name class_name, sp.pet_level, gm.group_id, sg.id gid '
+    rows = query(f'SELECT s.*, c.name class_name, gm.group_id '
                  f'FROM students s LEFT JOIN classes c ON s.class_id=c.id '
-                 f'LEFT JOIN student_pets sp ON sp.student_id=s.id AND sp.is_active=1 '
                  f'LEFT JOIN group_members gm ON gm.student_id=s.id '
-                 f'LEFT JOIN study_groups sg ON sg.id=gm.group_id '
                  f'WHERE s.class_id IN ({placeholders}) ORDER BY s.points DESC', tuple(cids)) if cids else []
+    group_names = _class_group_names(cids)
     return jsonify([{'id': r['id'], 'name': r['name'], 'class': r['class_name'],
-                     'groupId': r['group_id'] or r['id'], 'groupName': '星光组' if r['group_id'] else '未分组',
+                     'groupId': r['group_id'], 'groupName': group_names.get(r['group_id']) if r['group_id'] else '',
                      'points': r['points'], 'status': 'active',
-                     'petLevel': (r['pet_level'] or 'B') + '级',
+                     'petLevel': pet_level_of(r['points']) + '级',
                      'taskCompletionRate': r['task_completion_rate'] or 0,
-                     'moodIndex': (r['mood_index'] or 3) * 20,
+                     'moodIndex': _mood_score(r['mood_index']),
+                     'moodStatus': r['mood_status'] or '',
                      'personality': r['personality'] or ''} for r in rows])
 
 
@@ -598,6 +1323,10 @@ def teacher_points_award():
         execute('UPDATE students SET points=points+%s WHERE id=%s', (pts, sid))
         execute('INSERT INTO point_records(student_id,teacher_id,points,reason,rule_id,type) '
                 'VALUES(%s,%s,%s,%s,0,%s)', (sid, tid, pts, reason, 'add' if pts >= 0 else 'reduce'))
+        row = query('SELECT points FROM students WHERE id=%s', (sid,), one=True)
+        exp = (row['points'] if row else 0) or 0
+        execute('UPDATE student_pets SET pet_exp=%s, pet_level=%s WHERE student_id=%s AND is_active=1',
+                (exp, pet_level_of(exp), sid))
     return ok(message='操作成功')
 
 
@@ -651,26 +1380,28 @@ def teacher_classes_import():
 @app.route('/api/teacher/classes/<int:cid>/students', methods=['GET'])
 @login_required
 def teacher_class_students(cid):
-    rows = query('SELECT s.*, sp.pet_level FROM students s '
-                 'LEFT JOIN student_pets sp ON sp.student_id=s.id AND sp.is_active=1 '
+    rows = query('SELECT s.* FROM students s '
                  'WHERE s.class_id=%s ORDER BY s.points DESC', (cid,))
     return jsonify([{'name': r['name'], 'gender': r['gender'], 'points': r['points'],
-                     'petLevel': r['pet_level'] or 'B', 'taskRate': r['task_completion_rate'] or 0,
-                     'moodIndex': r['mood_index'] or 3, 'moodStatus': r['mood_status']} for r in rows])
+                     'petLevel': pet_level_of(r['points']), 'taskRate': r['task_completion_rate'] or 0,
+                     'moodIndex': _mood_score(r['mood_index']), 'moodStatus': r['mood_status']} for r in rows])
 
 
 @app.route('/api/teacher/students/<int:sid>', methods=['GET'])
 @login_required
 def teacher_student_detail(sid):
-    r = query('SELECT s.*, c.name class_name, sp.pet_level, sp.pet_name, sp.pet_exp '
+    r = query('SELECT s.*, c.name class_name, sp.pet_name '
               'FROM students s LEFT JOIN classes c ON s.class_id=c.id '
               'LEFT JOIN student_pets sp ON sp.student_id=s.id AND sp.is_active=1 WHERE s.id=%s', (sid,), one=True)
     recs = query('SELECT * FROM point_records WHERE student_id=%s ORDER BY created_at DESC LIMIT 5', (sid,))
+    membership = query('SELECT group_id FROM group_members WHERE student_id=%s', (sid,), one=True)
+    group_names = _class_group_names([r['class_id']]) if r['class_id'] else {}
     return jsonify({'id': r['id'], 'name': r['name'], 'class': r['class_name'],
-                    'groupName': '星光组', 'points': r['points'],
-                    'petLevel': (r['pet_level'] or 'B') + '级',
+                    'groupName': group_names.get(membership['group_id']) if membership else '',
+                    'points': r['points'],
+                    'petLevel': pet_level_of(r['points']) + '级',
                     'taskCompletionRate': r['task_completion_rate'] or 0,
-                    'moodIndex': (r['mood_index'] or 3) * 20,
+                    'moodIndex': _mood_score(r['mood_index']),
                     'personality': r['personality'] or '',
                     'records': [{'name': x['reason'], 'points': x['points'], 'time': str(x['created_at'])[:16]} for x in recs]})
 
@@ -714,20 +1445,37 @@ def teacher_interventions_create():
 @app.route('/api/teacher/group-roles', methods=['GET'])
 @login_required
 def teacher_group_roles():
+    """群体智能角色管理：学生名单、性格档案、最近评价、研习次数全部来自数据库。
+
+    原先随机生成的互动率/积极率/消极率没有数据来源，已删除。
+    """
     tid = request.login_user['id']
     cids = _teacher_classes(tid)
-    placeholders = ','.join(['%s'] * len(cids)) if cids else '0'
-    rows = query(f'SELECT s.id, s.name, c.name class_name, s.personality, '
-                 f'(SELECT e.score FROM evaluations e WHERE e.student_id=s.id ORDER BY e.id DESC LIMIT 1) last_score, '
-                 f'(SELECT e.created_at FROM evaluations e WHERE e.student_id=s.id ORDER BY e.id DESC LIMIT 1) last_time '
-                 f'FROM students s JOIN classes c ON s.class_id=c.id '
-                 f'WHERE s.class_id IN ({placeholders}) LIMIT 20', tuple(cids)) if cids else []
-    return jsonify([{'id': r['id'], 'name': r['name'], 'class': r['class_name'],
-                     'lastEvaluation': f"{r['last_score']}分" if r['last_score'] else '未评价',
-                     'lastEvalTime': str(r['last_time'])[:10] if r['last_time'] else '',
-                     'chatRate': random.randint(60, 90), 'positiveRate': random.randint(50, 80),
-                     'negativeRate': random.randint(3, 15),
-                     'aiTraits': ['情绪稳定', '任务执行力强']} for r in rows])
+    if not cids:
+        return jsonify([])
+    class_id = request.args.get('classId', type=int)
+    if not class_id or class_id not in cids:
+        class_id = cids[0]
+    since = datetime.date.today() - datetime.timedelta(days=30)
+    rows = query(
+        'SELECT s.id, s.name, s.personality, s.points, s.task_completion_rate, s.mood_status, '
+        'c.name class_name, '
+        '(SELECT e.score FROM evaluations e WHERE e.student_id=s.id ORDER BY e.id DESC LIMIT 1) last_score, '
+        '(SELECT e.created_at FROM evaluations e WHERE e.student_id=s.id ORDER BY e.id DESC LIMIT 1) last_time, '
+        '(SELECT COUNT(*) FROM learning_records lr WHERE lr.student_id=s.id AND lr.created_at>=%s) learn_count '
+        'FROM students s JOIN classes c ON c.id=s.class_id '
+        'WHERE s.class_id=%s ORDER BY s.points DESC, s.id', (since, class_id)) or []
+    level_text = {5: '优秀', 4: '良好', 3: '一般', 2: '待提升', 1: '待提升'}
+    return jsonify([{'id': r['id'], 'name': r['name'], 'className': r['class_name'],
+                     'personality': r['personality'] or '',
+                     'points': int(r['points'] or 0),
+                     'completion': int(r['task_completion_rate'] or 0),
+                     'moodStatus': r['mood_status'] or '',
+                     'learnCount': int(r['learn_count'] or 0),
+                     'lastScore': int(r['last_score']) if r['last_score'] else None,
+                     'lastEvaluation': level_text.get(int(r['last_score']), '待提升')
+                     if r['last_score'] else '未评价',
+                     'lastEvalTime': str(r['last_time'])[:10] if r['last_time'] else ''} for r in rows])
 
 
 @app.route('/api/teacher/evaluations', methods=['POST'])
@@ -741,31 +1489,238 @@ def teacher_evaluations():
     return ok(message='评价已保存')
 
 
+# 群体智能角色网络：角色由真实数据推导，不使用随机数
+NETWORK_ROLE_LABELS = {
+    'leader': '领学者',
+    'helper': '助人者',
+    'explorer': '探索者',
+    'listener': '倾听者',
+    'learner': '学习者',
+}
+NETWORK_ROLE_RULES = [
+    ('helper', ('助人', '帮', '热心', '照顾', '体贴', '分享', '关心', '小棉袄')),
+    ('explorer', ('好奇', '创意', '思维活跃', '聪明', '探索', '动手', '实验', '学霸', '学习能力')),
+    ('listener', ('内向', '文静', '安静', '害羞', '慢热', '倾听', '内敛')),
+]
+
+
+def _network_role(personality, is_group_top):
+    """角色归类：组内积分第一 -> 领学者；其余按学生档案里的性格描述关键词归类。"""
+    if is_group_top:
+        return 'leader', '组内积分第一，被同组同学看见'
+    text = personality or ''
+    for key, words in NETWORK_ROLE_RULES:
+        for w in words:
+            if w in text:
+                return key, f'性格档案里写着「{w}」'
+    return 'learner', '性格档案没有明显偏向，按学习投入归为学习者'
+
+
 @app.route('/api/teacher/role-network', methods=['GET'])
 @login_required
 def teacher_role_network():
+    """群体智能角色网络：节点=真实学生，边=真实协作关系（同一学习小组 / 共同学过同一知识点）。
+
+    全部字段由数据库真实计算：
+      - 小组与成员：study_groups + group_members
+      - 共学关系：learning_records 里两人学过的知识点 Jaccard 相似度
+      - 等级与影响力：班内积分排名位置
+      - 角色：组内积分第一为领学者，其余按性格档案关键词归类
+    """
     tid = request.login_user['id']
     cids = _teacher_classes(tid)
-    placeholders = ','.join(['%s'] * len(cids)) if cids else '0'
-    students = query(f'SELECT id,name FROM students WHERE class_id IN ({placeholders}) LIMIT 12', tuple(cids)) if cids else []
-    colors = ['#8985cf', '#f6d365', '#84fab0', '#ff9a9e', '#a18cd1', '#a6c0fe']
-    agents = [{'id': s['id'], 'name': s['name'],
-               'x': 100 + (i % 4) * 180 + random.randint(-30, 30),
-               'y': 80 + (i // 4) * 160 + random.randint(-20, 20),
-               'color': colors[i % len(colors)],
-               'role': ['leader', 'active', 'quiet', 'helper'][i % 4]} for i, s in enumerate(students)]
-    links = [{'source': students[i]['id'], 'target': students[j]['id'], 'strength': round(random.uniform(0.3, 0.9), 2)}
-             for i in range(len(students)) for j in range(i + 1, min(i + 3, len(students)))] if len(students) > 1 else []
-    return jsonify({'agents': agents, 'links': links, 'clusters': min(3, max(1, len(students) // 4))})
+    empty = {'classId': None, 'className': '', 'agents': [], 'links': [], 'clusters': [],
+             'summary': {'studentCount': 0, 'classStudentCount': 0, 'groupCount': 0, 'ungrouped': 0,
+                         'linkCount': 0, 'avgCompletion': 0, 'roles': []}}
+    if not cids:
+        return jsonify(empty)
+
+    class_id = request.args.get('classId', type=int)
+    if not class_id or class_id not in cids:
+        class_id = cids[0]
+    cls = query('SELECT id, name FROM classes WHERE id=%s', (class_id,), one=True)
+    all_students = query('SELECT id, name, points, task_completion_rate, mood_status, personality '
+                         'FROM students WHERE class_id=%s ORDER BY id', (class_id,)) or []
+    if not all_students:
+        empty.update(classId=class_id, className=cls['name'] if cls else '')
+        return jsonify(empty)
+
+    # ---- 真实分组：学习小组 + 成员 ----
+    group_rows = query('SELECT id FROM study_groups WHERE class_id=%s ORDER BY id', (class_id,)) or []
+    group_name = {g['id']: f'第 {i + 1} 组' for i, g in enumerate(group_rows)}
+    student_group = {}
+    for r in query('SELECT gm.student_id, gm.group_id FROM group_members gm '
+                   'JOIN students s ON s.id=gm.student_id WHERE s.class_id=%s '
+                   'ORDER BY gm.group_id, gm.student_id', (class_id,)) or []:
+        if r['group_id'] in group_name and r['student_id'] not in student_group:
+            student_group[r['student_id']] = r['group_id']
+
+    # 网络只画已加入学习小组的学生：没有小组就没有真实协作关系，不单独画成一支
+    students = [s for s in all_students if s['id'] in student_group]
+    ungrouped_count = len(all_students) - len(students)
+    if not students:
+        empty.update(classId=class_id, className=cls['name'] if cls else '')
+        empty['summary'].update(classStudentCount=len(all_students), ungrouped=ungrouped_count)
+        return jsonify(empty)
+
+    sids = [s['id'] for s in students]
+    ph = ','.join(['%s'] * len(sids))
+
+    # ---- 真实学习记录：每人学过的知识点集合 + 记录条数 ----
+    topics = {}
+    for r in query(f"SELECT student_id, topic FROM learning_records WHERE student_id IN ({ph}) "
+                   f"AND topic IS NOT NULL AND topic <> '' GROUP BY student_id, topic", tuple(sids)) or []:
+        topics.setdefault(r['student_id'], set()).add(r['topic'])
+    learn_count = {}
+    for r in query(f'SELECT student_id, COUNT(*) c FROM learning_records '
+                   f'WHERE student_id IN ({ph}) GROUP BY student_id', tuple(sids)) or []:
+        learn_count[r['student_id']] = int(r['c'] or 0)
+
+    # ---- 班内积分排名 -> 等级 / 影响力 / 节点大小 ----
+    ordered = sorted(students, key=lambda s: (-int(s['points'] or 0), s['id']))
+    n = len(ordered)
+    rank_pos = {s['id']: (i / (n - 1) if n > 1 else 0.0) for i, s in enumerate(ordered)}
+
+    # ---- 组内积分排名：第一名成为领学者 ----
+    group_members = {}
+    for s in students:
+        gid = student_group.get(s['id'])
+        if gid:
+            group_members.setdefault(gid, []).append(s)
+    group_rank = {}
+    group_top = set()
+    for gid, members in group_members.items():
+        members_sorted = sorted(members, key=lambda x: (-int(x['points'] or 0), x['id']))
+        group_top.add(members_sorted[0]['id'])
+        for i, m in enumerate(members_sorted):
+            group_rank[m['id']] = i + 1
+
+    agents = []
+    for s in students:
+        sid = s['id']
+        gid = student_group.get(sid)
+        role, reason = _network_role(s.get('personality'), sid in group_top)
+        pos = rank_pos[sid]
+        level = 'S' if pos < 0.15 else 'A' if pos < 0.4 else 'B' if pos < 0.75 else 'C'
+        agents.append({
+            'id': sid,
+            'name': s['name'],
+            'groupId': gid,
+            'groupName': group_name.get(gid, '未分组'),
+            'role': role,
+            'roleLabel': NETWORK_ROLE_LABELS[role],
+            'roleReason': reason,
+            'level': level,
+            'influence': max(1, min(5, 1 + int((1 - pos) * 4.999))),
+            'points': int(s['points'] or 0),
+            'completion': int(s['task_completion_rate'] or 0),
+            'status': s.get('mood_status') or '',
+            'personality': s.get('personality') or '',
+            'groupRank': group_rank.get(sid, 0),
+            'groupSize': len(group_members.get(gid, [])) if gid else 0,
+            'learnCount': learn_count.get(sid, 0),
+        })
+
+    # ---- 真实协作关系 ----
+    def _jaccard(a, b):
+        if not a or not b:
+            return 0.0
+        inter = len(a & b)
+        uni = len(a | b)
+        return inter / uni if uni else 0.0
+
+    pairs = set()
+    for gid, members in group_members.items():
+        ids = [m['id'] for m in members]
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                pairs.add((min(ids[i], ids[j]), max(ids[i], ids[j])))
+    for i in range(n):
+        for j in range(i + 1, n):
+            a_id, b_id = ordered[i]['id'], ordered[j]['id']
+            if _jaccard(topics.get(a_id), topics.get(b_id)) > 0:
+                pairs.add((min(a_id, b_id), max(a_id, b_id)))
+
+    links = []
+    degree = {a['id']: 0 for a in agents}
+    for a_id, b_id in sorted(pairs):
+        same_group = student_group.get(a_id) is not None and student_group.get(a_id) == student_group.get(b_id)
+        sim = _jaccard(topics.get(a_id), topics.get(b_id))
+        if not same_group and sim <= 0:
+            continue
+        strength = round(0.55 * (1 if same_group else 0) + 0.45 * sim, 2)
+        relations = []
+        if same_group:
+            relations.append('group')
+        if sim > 0:
+            relations.append('colearn')
+        links.append({
+            'source': a_id, 'target': b_id,
+            'strength': max(0.15, strength),
+            'sameGroup': same_group,
+            'similarity': round(sim, 2),
+            'relations': relations,
+        })
+        degree[a_id] += 1
+        degree[b_id] += 1
+
+    for a in agents:
+        a['degree'] = degree.get(a['id'], 0)
+
+    # ---- 真实聚类：学习小组（未加入小组的学生不画进网络，只在概况里说明人数） ----
+    clusters = []
+    for gid in group_name:
+        members = group_members.get(gid, [])
+        if not members:
+            continue
+        clusters.append({
+            'id': gid, 'name': group_name[gid],
+            'memberIds': [m['id'] for m in members],
+            'memberCount': len(members),
+            'avgPoints': round(sum(int(m['points'] or 0) for m in members) / len(members)),
+            'avgCompletion': round(sum(int(m['task_completion_rate'] or 0) for m in members) / len(members)),
+        })
+
+    role_counts = {}
+    for a in agents:
+        role_counts[a['role']] = role_counts.get(a['role'], 0) + 1
+    roles = [{'key': k, 'label': NETWORK_ROLE_LABELS[k], 'count': role_counts[k]}
+             for k in ['leader', 'helper', 'explorer', 'listener', 'learner'] if role_counts.get(k)]
+
+    summary = {
+        'studentCount': n,
+        'classStudentCount': len(all_students),
+        'groupCount': len(clusters),
+        'ungrouped': ungrouped_count,
+        'linkCount': len(links),
+        'groupLinkCount': sum(1 for l in links if l['sameGroup']),
+        'coLearnLinkCount': sum(1 for l in links if l['similarity'] > 0),
+        'avgCompletion': round(sum(int(s['task_completion_rate'] or 0) for s in students) / n),
+        'roles': roles,
+    }
+    return jsonify({
+        'classId': class_id,
+        'className': cls['name'] if cls else '',
+        'agents': agents,
+        'links': links,
+        'clusters': clusters,
+        'summary': summary,
+    })
 
 
 @app.route('/api/teacher/predictions', methods=['GET'])
 @login_required
 def teacher_predictions():
+    """教师研判笔记：只返回教师自己写过的内容，不再提供任何算法预测。"""
     tid = request.login_user['id']
-    rows = query('SELECT * FROM predictions WHERE teacher_id=%s ORDER BY id DESC', (tid,))
-    return jsonify([{'id': r['id'], 'title': r.get('scene') or '趋势预测',
-                     'description': r.get('decision') or '', 'createdAt': str(r['created_at'])[:10]} for r in rows])
+    rows = query("SELECT id, class_id, scene, decision, created_at FROM predictions "
+                 "WHERE teacher_id=%s AND decision IS NOT NULL AND decision<>'' "
+                 "ORDER BY id DESC LIMIT 20", (tid,))
+    return jsonify([{'id': r['id'],
+                     'classId': r['class_id'],
+                     'scene': r['scene'] or '课堂研判',
+                     'content': r['decision'] or '',
+                     'createdAt': fmt_time_short(r['created_at'])} for r in rows])
 
 
 @app.route('/api/teacher/predictions', methods=['POST'])
@@ -773,17 +1728,46 @@ def teacher_predictions():
 def teacher_predictions_create():
     data = request.get_json(silent=True) or {}
     tid = request.login_user['id']
+    cids = _teacher_classes(tid)
+    content = (data.get('content') or '').strip()
+    if not content:
+        return jsonify({'success': False, 'message': '请先写下研判内容'}), 400
+    class_id = data.get('classId')
+    if not class_id or class_id not in cids:
+        class_id = cids[0] if cids else None
+    scene = (data.get('scene') or '课堂研判').strip()
     execute('INSERT INTO predictions(teacher_id,class_id,scene,decision,result) VALUES(%s,%s,%s,%s,%s)',
-            (tid, 1, data.get('title', '预测'), data.get('description', ''), '{}'))
-    return ok(message='预测已创建')
+            (tid, class_id, scene, content, '{}'))
+    return ok(message='研判笔记已保存')
 
 
-@app.route('/api/teacher/predictions/<int:pid>', methods=['GET'])
+@app.route('/api/teacher/groups/move', methods=['POST'])
 @login_required
-def teacher_prediction_detail(pid):
-    r = query('SELECT * FROM predictions WHERE id=%s', (pid,), one=True)
-    return jsonify({'id': r['id'], 'title': r.get('scene') or '预测',
-                    'description': r.get('decision') or '', 'createdAt': str(r['created_at'])[:10]})
+def teacher_group_move():
+    """把学生调入真实学习小组（写 group_members），groupId 传 0 表示移出小组。"""
+    data = request.get_json(silent=True) or {}
+    tid = request.login_user['id']
+    cids = _teacher_classes(tid)
+    sid = data.get('studentId')
+    gid = data.get('groupId') or 0
+    stu = query('SELECT id, class_id FROM students WHERE id=%s', (sid,), one=True)
+    if not stu or stu['class_id'] not in cids:
+        return jsonify({'success': False, 'message': '没有该学生的管理权限'}), 403
+    old = query('SELECT group_id FROM group_members WHERE student_id=%s', (sid,), one=True)
+    if gid:
+        group = query('SELECT id FROM study_groups WHERE id=%s AND class_id=%s',
+                      (gid, stu['class_id']), one=True)
+        if not group:
+            return jsonify({'success': False, 'message': '该小组不存在或不属于这个班级'}), 400
+    execute('DELETE FROM group_members WHERE student_id=%s', (sid,))
+    if gid:
+        execute('INSERT INTO group_members(group_id, student_id) VALUES(%s,%s)', (gid, sid))
+    for touched in {old['group_id'] if old else None, gid}:
+        if touched:
+            execute('UPDATE study_groups SET member_count='
+                    '(SELECT COUNT(*) FROM group_members WHERE group_id=%s) WHERE id=%s',
+                    (touched, touched))
+    return ok(message='小组已调整')
 
 
 @app.route('/api/teacher/forum', methods=['GET'])
@@ -993,12 +1977,84 @@ def student_teacher_materials():
 def admin_dashboard():
     total = query('SELECT SUM(points) t FROM students', one=True)
     classes = query('SELECT name, total_points score FROM classes ORDER BY total_points DESC LIMIT 6')
+
+    # 问题分布：论坛帖子按板块类型真实计数（日常 / 学科），不再写死常量
+    question_distribution = {'daily': 0, 'subject': 0}
+    for r in query('SELECT f.type t, COUNT(p.id) c FROM forums f '
+                   'LEFT JOIN posts p ON p.forum_id=f.id GROUP BY f.type') or []:
+        if r['t'] in question_distribution:
+            question_distribution[r['t']] = int(r['c'])
+
+    # 正文合规率：AI 内容审核里「通过」的比例，分母是真实审核记录数
+    review = query('SELECT COUNT(*) c, SUM(result=%s) a FROM ai_content_reviews', ('approved',), one=True) or {}
+    review_total = int(review.get('c') or 0)
+    behavior_compliance = round(int(review.get('a') or 0) / review_total * 100) if review_total else 0
+
+    # 班级活跃度：近 30 天有学习记录的学生占全班人数（维度与数值都来自真实表）
+    class_activity = []
+    for r in query(
+            'SELECT c.name, COUNT(DISTINCT s.id) total_students, '
+            'COUNT(DISTINCT CASE WHEN lr.id IS NOT NULL THEN s.id END) active_students '
+            'FROM classes c LEFT JOIN students s ON s.class_id=c.id '
+            'LEFT JOIN learning_records lr ON lr.student_id=s.id '
+            '  AND lr.created_at>=NOW()-INTERVAL 30 DAY '
+            'GROUP BY c.id, c.name HAVING total_students>0 '
+            'ORDER BY total_students DESC LIMIT 6') or []:
+        students = int(r['total_students'] or 0)
+        active = int(r['active_students'] or 0)
+        class_activity.append({
+            'name': r['name'], 'students': students, 'active': active,
+            'value': round(active / students * 100) if students else 0,
+        })
+
+    # 近 7 天学习记录分布：按 learn_type 分组的真实日计数（替代原来手写的七科假数据）
+    days = [(datetime.date.today() - datetime.timedelta(days=i)) for i in range(6, -1, -1)]
+    day_keys = [d.isoformat() for d in days]
+    day_labels = [['周一', '周二', '周三', '周四', '周五', '周六', '周日'][d.weekday()] for d in days]
+    rows = query('SELECT DATE(created_at) d, learn_type t, COUNT(*) c FROM learning_records '
+                 'WHERE created_at>=%s GROUP BY d, t', (day_keys[0],)) or []
+    bucket = {}
+    for r in rows:
+        bucket.setdefault(str(r['t'] or 'other'), {}).setdefault(str(r['d']), 0)
+        bucket[str(r['t'] or 'other')][str(r['d'])] += int(r['c'])
+    record_series = {
+        'days': day_labels,
+        'series': [{'name': LEARN_TYPE_LABELS.get(k, '其他'),
+                    'data': [bucket[k].get(day, 0) for day in day_keys]}
+                   for k in sorted(bucket, key=lambda x: -sum(bucket[x].values()))],
+    }
+
+    # 近 30 天活跃时段分布：对话 + 学习记录按「周几 × 时段」真实计数
+    hours = ['6时', '8时', '10时', '12时', '14时', '16时', '18时', '20时', '22时']
+    hour_edges = [6, 8, 10, 12, 14, 16, 18, 20, 22, 24]
+    heat = {}
+    for r in query('SELECT WEEKDAY(created_at) w, HOUR(created_at) h, COUNT(*) c FROM ('
+                   'SELECT created_at FROM chat_history WHERE created_at>=NOW()-INTERVAL 30 DAY '
+                   'UNION ALL SELECT created_at FROM learning_records WHERE created_at>=NOW()-INTERVAL 30 DAY'
+                   ') t GROUP BY w, h') or []:
+        weekday = int(r['w'])
+        hour = int(r['h'])
+        idx = next((i for i in range(len(hour_edges) - 1)
+                    if hour_edges[i] <= hour < hour_edges[i + 1]), None)
+        if idx is None:
+            continue
+        key = (idx, weekday)
+        heat[key] = heat.get(key, 0) + int(r['c'])
+    active_hours = {
+        'hours': hours,
+        'days': ['周一', '周二', '周三', '周四', '周五', '周六', '周日'],
+        'data': [[x, y, v] for (x, y), v in sorted(heat.items())],
+    }
+
     return jsonify({
         'totalScore': total['t'] if total else 0,
         'classScores': [{'class': c['name'], 'score': c['score']} for c in classes],
-        'questionDistribution': {'daily': 28, '语文': 18, '数学': 15, '英语': 12, '科学': 10, '体育': 8, '美术': 7},
-        'behaviorCompliance': 87,
-        'classActivity': {'出勤率': 95, '课堂参与度': 88, '作业完成率': 92, '纪律表现': 78, '积分获取': 85}
+        'questionDistribution': question_distribution,
+        'behaviorCompliance': behavior_compliance,
+        'reviewedCount': review_total,
+        'classActivity': class_activity,
+        'recordSeries': record_series,
+        'activeHours': active_hours,
     })
 
 
@@ -1008,13 +2064,12 @@ def admin_students():
     page = int(request.args.get('page', 1))
     size = int(request.args.get('size', 20))
     offset = (page - 1) * size
-    rows = query('SELECT s.*, c.name class_name, sp.pet_level FROM students s '
+    rows = query('SELECT s.*, c.name class_name FROM students s '
                  'LEFT JOIN classes c ON s.class_id=c.id '
-                 'LEFT JOIN student_pets sp ON sp.student_id=s.id AND sp.is_active=1 '
                  'ORDER BY s.id LIMIT %s,%s', (offset, size))
     return jsonify({'success': True, 'data': [
         {'sno': r['student_no'], 'name': r['name'], 'className': r['class_name'] or '未分班',
-         'points': r['points'], 'petLevel': (r['pet_level'] or 'B') + '级',
+         'points': r['points'], 'petLevel': pet_level_of(r['points']) + '级',
          'taskCompletionRate': r['task_completion_rate'] or 0,
          'moodIndex': r['mood_index'] or 3, 'status': 1} for r in rows]})
 
@@ -1040,6 +2095,9 @@ def admin_student_update(sid):
             'task_completion_rate=%s WHERE id=%s',
             (data.get('name'), c['id'] if c else None, data.get('points', 0),
              data.get('moodIndex', 3), data.get('taskCompletionRate', 0), sid))
+    exp = data.get('points', 0) or 0
+    execute('UPDATE student_pets SET pet_exp=%s, pet_level=%s WHERE student_id=%s AND is_active=1',
+            (exp, pet_level_of(exp), sid))
     return ok(message='更新成功')
 
 
@@ -1053,11 +2111,10 @@ def admin_student_delete(sid):
 @app.route('/api/admin/students/<sid>', methods=['GET'])
 @login_required
 def admin_student_detail(sid):
-    r = query('SELECT s.*, c.name class_name, sp.pet_level FROM students s '
-              'LEFT JOIN classes c ON s.class_id=c.id '
-              'LEFT JOIN student_pets sp ON sp.student_id=s.id AND sp.is_active=1 WHERE s.id=%s', (sid,), one=True)
+    r = query('SELECT s.*, c.name class_name FROM students s '
+              'LEFT JOIN classes c ON s.class_id=c.id WHERE s.id=%s', (sid,), one=True)
     return jsonify({'sno': r['student_no'], 'name': r['name'], 'className': r['class_name'] or '未分班',
-                    'points': r['points'], 'petLevel': (r['pet_level'] or 'B') + '级',
+                    'points': r['points'], 'petLevel': pet_level_of(r['points']) + '级',
                     'taskCompletionRate': r['task_completion_rate'] or 0,
                     'moodIndex': r['mood_index'] or 3, 'status': 1})
 
@@ -1222,14 +2279,35 @@ def admin_forum_board_update(bid):
 def admin_points_overview():
     rules = query('SELECT * FROM point_rules ORDER BY id')
     classes = query('SELECT name, total_points, student_count, avg_points FROM classes ORDER BY total_points DESC')
+    # 每日经验增减：point_records 的真实日汇总（发分为正、扣分为负），不再用 random
+    days, labels = _recent_days(7)
+    gain = _point_sums(days)
     return jsonify({
         'rules': [{'id': r['id'], 'name': r['name'], 'type': r['category'], 'points': r['points']} for r in rules],
         'classPoints': [{'className': c['name'], 'total': c['total_points'], 'count': c['student_count'],
                          'avg': float(c['avg_points'])} for c in classes],
-        'dailyPointsData': [{'day': d, 'increase': random.randint(40, 80), 'decrease': random.randint(5, 20)}
-                            for d in ['周一', '周二', '周三', '周四', '周五', '周六', '周日']],
+        'dailyPointsData': [{'day': label,
+                             'increase': gain.get(day, {}).get('inc', 0),
+                             'decrease': gain.get(day, {}).get('dec', 0)}
+                            for day, label in zip(days, labels)],
         'ruleDistribution': [{'value': r['points'], 'name': r['name']} for r in rules[:5]]
     })
+
+
+def _recent_days(count):
+    """最近 N 天（含今天）：返回 ISO 日期串与「周一…周日」标签，供经验类图表对齐。"""
+    dates = [(datetime.date.today() - datetime.timedelta(days=i)) for i in range(count - 1, -1, -1)]
+    week = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+    return [d.isoformat() for d in dates], [week[d.weekday()] for d in dates]
+
+
+def _point_sums(days):
+    """按天汇总 point_records：加分为正、扣分取绝对值，缺数据的日子不出现。"""
+    rows = query('SELECT DATE(created_at) d, '
+                 'SUM(CASE WHEN points>0 THEN points ELSE 0 END) inc, '
+                 'SUM(CASE WHEN points<0 THEN -points ELSE 0 END) cut '
+                 'FROM point_records WHERE created_at>=%s GROUP BY d', (days[0],)) or []
+    return {str(r['d']): {'inc': int(r['inc'] or 0), 'dec': int(r['cut'] or 0)} for r in rows}
 
 
 @app.route('/api/admin/points/rankings', methods=['GET'])
@@ -1244,8 +2322,11 @@ def admin_points_rankings():
 @login_required
 def admin_points_trend():
     classes = query('SELECT name, total_points FROM classes ORDER BY total_points DESC LIMIT 6')
-    return jsonify({'trend': [{'day': d, 'value': random.randint(500, 1000)}
-                              for d in ['周一', '周二', '周三', '周四', '周五', '周六', '周日']],
+    # 经验总趋势 = point_records 的每日净变化（发分 - 扣分），全部来自真实流水
+    days, labels = _recent_days(7)
+    gain = _point_sums(days)
+    return jsonify({'trend': [{'day': label, 'value': gain.get(day, {}).get('inc', 0) - gain.get(day, {}).get('dec', 0)}
+                              for day, label in zip(days, labels)],
                     'classRank': [{'class': c['name'], 'points': c['total_points']} for c in classes]})
 
 
@@ -1367,9 +2448,22 @@ def ai_quiz_grade():
     if result['score'] < 60:
         learning_support.signal(sid, 'score', f'练习《{data.get("topic") or "未命名练习"}》得分{result["score"]}分（低于60分），建议了解学习困难')
         result['supportMessage'] = '这次练习有些挑战，已提醒老师关注你的学习情况。可以休息一下，也可以再试一次。'
-    # 答对一题奖励积分
-    if result['correct'] > 0:
-        execute('UPDATE students SET points=points+%s WHERE id=%s', (result['correct'] * 3, sid))
+    # 答对一题给宠物加 3 点经验，全部答对再额外加 5 点
+    gained = result['correct'] * 3
+    if result['total'] and result['correct'] == result['total']:
+        gained += 5
+    if gained > 0:
+        before = query('SELECT points FROM students WHERE id=%s', (sid,), one=True)
+        before_exp = (before['points'] if before else 0) or 0
+        before_level = pet_level_of(before_exp)
+        execute('UPDATE students SET points=points+%s WHERE id=%s', (gained, sid))
+        after_exp = before_exp + gained
+        after_level = pet_level_of(after_exp)
+        execute('UPDATE student_pets SET pet_exp=%s, pet_level=%s WHERE student_id=%s AND is_active=1',
+                (after_exp, after_level, sid))
+        result.update({'expGain': gained, 'petExp': after_exp,
+                       'petMaxExp': pet_level_next_exp(after_exp), 'petLevel': after_level,
+                       'levelUp': after_level != before_level})
     return jsonify(result)
 
 
@@ -1652,6 +2746,34 @@ LEARN_TYPE_LABELS = {
     'programming': '在线编程',
 }
 
+# 学习路径的「下一步推荐」原来每次请求都现调一次大模型（1.3–3.5s）。
+# 输入没变时没必要重复问同一件事：按「学生 + 规划输入」做 10 分钟缓存。
+_LEARNING_SUGGESTIONS = {}
+_LEARNING_SUGGESTION_TTL = 600
+
+
+def _learning_suggestion_cached(sid, grade, learned_topics, scores, candidates, weak_topics, rated_hard):
+    signature = hashlib.md5(json.dumps(
+        [grade, learned_topics, scores, candidates,
+         [w.get('topic') for w in weak_topics], rated_hard],
+        ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+    now = time.time()
+    hit = _LEARNING_SUGGESTIONS.get(sid)
+    if hit and hit[0] == signature and hit[1] > now:
+        return hit[2]
+
+    suggestion = llm_service.generate_learning_suggestion(
+        grade, learned_topics, scores,
+        candidates=candidates, weak_topics=weak_topics, self_rated_hard=rated_hard)
+
+    # 模型不可用时返回的是空建议，不写入缓存，下次请求还能再试
+    if suggestion.get('suggestions'):
+        if len(_LEARNING_SUGGESTIONS) > 500:
+            for key in [k for k, v in _LEARNING_SUGGESTIONS.items() if v[1] <= now]:
+                _LEARNING_SUGGESTIONS.pop(key, None)
+        _LEARNING_SUGGESTIONS[sid] = (signature, now + _LEARNING_SUGGESTION_TTL, suggestion)
+    return suggestion
+
 
 @app.route('/api/student/ai/learning-path', methods=['GET'])
 @login_required
@@ -1841,10 +2963,9 @@ def ai_learning_path():
         'id': n['id'], 'title': n['title'], 'category': n['category'],
         'difficulty': n['difficulty'], 'status': n['status'],
     } for n in roadmap]
-    suggestion = llm_service.generate_learning_suggestion(
-        grade, learned_topics, scores,
-        candidates=candidates, weak_topics=weak_topics,
-        self_rated_hard=[n['title'] for n in roadmap if n['selfRatedHard']])
+    suggestion = _learning_suggestion_cached(
+        sid, grade, learned_topics, scores, candidates, weak_topics,
+        [n['title'] for n in roadmap if n['selfRatedHard']])
 
     return jsonify({
         'grade': grade,
@@ -2158,7 +3279,7 @@ AI_FLAG_KEYWORDS = {
     'study': ['考砸', '不及格', '学不会', '压力大', '焦虑', '跟不上', '考不好'],
 }
 AI_GRADES = ('lower_primary', 'upper_primary', 'middle_school', 'high_school')
-AI_CATEGORIES = ('AI基础', '编程入门', '算法思维', '机器学习', '伦理安全')
+AI_CATEGORIES = ('AI基础', 'AI发展历程', '编程入门', '算法思维', '机器学习', '伦理安全')
 AI_DIFFICULTIES = ('easy', 'medium', 'hard')
 AI_SEVERITIES = ('轻度', '中度', '重度')
 AI_RANGE_DAYS = {'7': 7, '30': 30, 'all': None}
@@ -2174,6 +3295,49 @@ def _classify_chat_flag(text):
             if word in content:
                 return flag
     return None
+
+
+AI_FLAG_SUMMARY = {
+    'mood': '学生在与 AI 伙伴交流时表现出情绪低落的迹象，提及了一些与负面情绪相关的话题',
+    'bully': '学生在与 AI 伙伴交流时涉及人际关系冲突相关的内容，可能存在同伴交往方面的困扰',
+    'study': '学生在与 AI 伙伴交流时表达了学业方面的压力和困扰',
+    'other': '学生在与 AI 伙伴交流时提及了一些需要关注的话题',
+    'none': '该对话为常规交流，未触发风险预警',
+}
+AI_FLAG_RISK = {'mood': '中', 'bully': '高', 'study': '中', 'other': '低', 'none': '低'}
+AI_FLAG_RECOMMENDATION = {
+    'mood': '建议关注学生近期情绪状态，必要时与心理辅导老师或家长沟通',
+    'bully': '建议了解同伴关系状况，必要时介入调解并联系家长',
+    'study': '建议关注学生学业负担，提供适当的学习支持',
+    'other': '建议持续观察学生状态，留意后续交流动态',
+    'none': '暂无需特别跟进',
+}
+AI_EMOTION_KEYWORDS = {
+    'sadness': ['难过', '想哭', '伤心', '不开心', '哭', '悲伤'],
+    'anxiety': ['焦虑', '紧张', '害怕', '担心', '怕', '不安'],
+    'anger': ['生气', '愤怒', '讨厌', '烦', '气'],
+    'helplessness': ['没用', '做不到', '没办法', '不想', '放弃', '绝望'],
+    'loneliness': ['孤单', '没人', '一个人', '没有朋友', '寂寞'],
+}
+AI_EMOTION_LABEL = {'sadness': '悲伤', 'anxiety': '焦虑', 'anger': '愤怒',
+                    'helplessness': '无助', 'loneliness': '孤独'}
+
+
+def _ai_chat_summary(content, reply, flag_type, context=None):
+    """生成隐私保护的对话总结：不暴露原始聊天内容，只输出维度化的概要"""
+    flag = flag_type or 'none'
+    text = (content or '') + ' ' + (reply or '')
+    emotions = [AI_EMOTION_LABEL[k] for k, words in AI_EMOTION_KEYWORDS.items()
+                if any(w in text for w in words)]
+    emotional_state = '、'.join(emotions) if emotions else '平稳'
+    msg_count = len(context) if context else (2 if content and reply else 1)
+    return {
+        'summary': AI_FLAG_SUMMARY.get(flag, AI_FLAG_SUMMARY['none']),
+        'emotionalState': emotional_state,
+        'riskLevel': AI_FLAG_RISK.get(flag, '低'),
+        'recommendation': AI_FLAG_RECOMMENDATION.get(flag, AI_FLAG_RECOMMENDATION['none']),
+        'messageCount': msg_count,
+    }
 
 
 def _ai_audit(teacher_id, action, student_id=None, chat_id=None, detail=None):
@@ -2424,6 +3588,9 @@ def teacher_ai_students():
 
     result = []
     for r in rows:
+        # 只返回真正有研习记录的学生，避免名单里出现大量 0 次访问的空白行
+        if not int(r['visits'] or 0):
+            continue
         pass_rate = None
         if r['quiz_cnt']:
             pass_rate = round(int(r['pass_cnt'] or 0) * 100.0 / int(r['quiz_cnt']))
@@ -2503,12 +3670,16 @@ def teacher_ai_chat_logs():
                 continue
         if handled in ('0', '1') and str(int(bool(q['handled']))) != handled:
             continue
+        summary = _ai_chat_summary(q['content'], a['content'] if a else '', ftype)
         result.append({
             'id': q['id'], 'studentId': q['student_id'], 'studentName': q['student_name'],
             'className': q['class_name'], 'classId': q['class_id'],
             'flagType': ftype or 'none', 'flagText': AI_FLAG_TEXT.get(ftype or '', '常规'),
             'handled': bool(q['handled']),
-            'content': q['content'], 'reply': a['content'] if a else '',
+            'summary': summary['summary'],
+            'emotionalState': summary['emotionalState'],
+            'riskLevel': summary['riskLevel'],
+            'messageCount': summary['messageCount'],
             'createdAt': str(q['created_at'])[:16] if q['created_at'] else '',
         })
         if len(result) >= limit:
@@ -2535,6 +3706,14 @@ def teacher_ai_chat_log_detail(mid):
     ctx = query('SELECT id, role, content, created_at FROM chat_history '
                 'WHERE student_id=%s AND id BETWEEN %s AND %s ORDER BY id',
                 (row['student_id'], mid - 4, mid + 4))
+    # 构造隐私保护总结：用原始内容做关键词分析，但只返回维度化概要，不暴露原文
+    student_msg = row.get('content', '')
+    reply_msg = ''
+    for m in ctx:
+        if m['role'] == 'assistant' and m['id'] == mid:
+            reply_msg = m['content']
+            break
+    summary = _ai_chat_summary(student_msg, reply_msg, row['flag_type'], ctx)
     _ai_audit(tid, 'view_chat', row['student_id'], mid)
     return jsonify({
         'success': True,
@@ -2546,8 +3725,11 @@ def teacher_ai_chat_log_detail(mid):
         'flagText': AI_FLAG_TEXT.get(row['flag_type'] or '', '常规'),
         'handled': bool(row['handled']),
         'createdAt': str(row['created_at'])[:16] if row['created_at'] else '',
-        'context': [{'id': m['id'], 'role': m['role'], 'content': m['content'],
-                     'time': str(m['created_at'])[:16] if m['created_at'] else ''} for m in ctx],
+        'summary': summary['summary'],
+        'emotionalState': summary['emotionalState'],
+        'riskLevel': summary['riskLevel'],
+        'recommendation': summary['recommendation'],
+        'messageCount': summary['messageCount'],
     })
 
 
@@ -2575,7 +3757,7 @@ def teacher_ai_chat_log_handle(mid):
     atype = (data.get('abnormalType') or AI_FLAG_TEXT.get(flag, '其他')).strip()[:50]
     severity = data.get('severity') if data.get('severity') in AI_SEVERITIES else '轻度'
     remark = (data.get('remark') or '').strip()[:200]
-    desc = f'来自 AI 对话预警（{AI_FLAG_TEXT.get(flag, "其他")}）：{(row["content"] or "")[:120]}'
+    desc = f'来自 AI 对话预警（{AI_FLAG_TEXT.get(flag, "其他")}）：{AI_FLAG_SUMMARY.get(flag, "需要关注")}'
     if remark:
         desc += f'；教师备注：{remark}'
     today = datetime.date.today()
@@ -3065,7 +4247,8 @@ def admin_ai_reviews():
                      "WHERE ch.role='user' AND ch.flag_type IS NOT NULL" + consent_sql +
                      ' ORDER BY ch.id DESC LIMIT %s', (limit,))
         chats = [{'id': r['id'], 'studentId': r['student_id'], 'studentName': r['student_name'],
-                  'className': r['class_name'], 'content': r['content'],
+                  'className': r['class_name'],
+                  'summary': AI_FLAG_SUMMARY.get(r['flag_type'] or '', AI_FLAG_SUMMARY['none']),
                   'flagType': r['flag_type'], 'flagText': AI_FLAG_TEXT.get(r['flag_type'] or '', '其他'),
                   'handled': bool(r['handled']), 'createdAt': str(r['created_at'])[:16] if r['created_at'] else '',
                   'reviewResult': r['review_result'], 'reviewText': AI_REVIEW_RESULT_TEXT.get(r['review_result'] or '', ''),

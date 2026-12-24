@@ -31,7 +31,7 @@
       <el-table-column prop="id" label="ID" width="60" />
       <el-table-column prop="name" label="姓名" min-width="80" />
       <el-table-column prop="class" label="班级" min-width="120" />
-      <el-table-column prop="points" label="积分" width="80" />
+      <el-table-column prop="points" label="经验" width="80" />
       <el-table-column prop="petLevel" label="宠物等级" width="90" />
       <el-table-column prop="taskCompletionRate" label="任务完成率" min-width="100">
         <template #default="{ row }">
@@ -62,7 +62,7 @@
             <el-option v-for="c in classList" :key="c" :label="c" :value="c" />
           </el-select>
         </el-form-item>
-        <el-form-item label="初始积分">
+        <el-form-item label="初始经验">
           <el-input-number v-model="form.points" :min="0" />
         </el-form-item>
         <el-form-item label="宠物等级">

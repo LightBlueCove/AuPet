@@ -1,549 +1,427 @@
 <template>
   <div class="dashboard">
-    <div class="welcome-banner">
-      <div class="banner-content">
-        <div class="banner-text">
-          <h2>早上好，王小明老师</h2>
-          <p>今天有 {{ stats.todayTask }} 个任务要完成，继续加油！</p>
-        </div>
-        <div class="banner-right">
-          <div class="psychological-score">
-            <span class="score-label">班级整体心理状态</span>
-            <span class="score-value">良好</span>
-          </div>
-        </div>
+    <section class="hero">
+      <div class="hero-copy">
+        <p class="hero-eyebrow">{{ todayLabel }} · 负责 {{ stats.classCount }} 个班</p>
+        <h2>{{ greeting }}，{{ teacherName }}老师</h2>
+        <p class="hero-sub">
+          班里有 {{ stats.studentCount }} 名学生，{{ stats.activeTask }} 个任务正在进行；
+          <template v-if="mood.focus">有 {{ mood.focus }} 名学生的情绪状态需要关注。</template>
+          <template v-else>目前没有需要关注的异常情绪记录。</template>
+        </p>
       </div>
-    </div>
+      <div class="hero-side">
+        <span class="hero-side-label">情绪状态良好</span>
+        <b>{{ moodScore }}%</b>
+        <span class="hero-side-note">{{ mood.good }} / {{ moodTotal }} 人</span>
+      </div>
+    </section>
 
-    <div class="warning-banner" v-if="abnormalStudents.length > 0">
+    <div v-if="abnormalStudents.length" class="warning-strip">
       <el-icon><WarningFilled /></el-icon>
       <span>发现 {{ abnormalStudents.length }} 名学生情绪异常，请及时关注</span>
-      <el-button type="warning" link @click="$router.push('/intervention')">查看详情</el-button>
+      <router-link to="/teacher/intervention">去干预管理</router-link>
     </div>
 
-    <el-row :gutter="16">
-      <el-col :span="6">
-        <div class="stat-card">
-          <div class="stat-icon" style="background: linear-gradient(135deg, #f48d45 0%, #f4bb6e 100%)">
-            <el-icon><User /></el-icon>
-          </div>
-          <div class="stat-info">
-            <div class="stat-value">{{ stats.studentCount }}</div>
-            <div class="stat-label">我的学生</div>
-          </div>
+    <section class="stat-grid">
+      <div class="stat-card">
+        <div class="stat-icon purple"><el-icon><User /></el-icon></div>
+        <div class="stat-info">
+          <b>{{ stats.studentCount }}</b>
+          <span>我的学生</span>
         </div>
-      </el-col>
-      <el-col :span="6">
-        <div class="stat-card">
-          <div class="stat-icon" style="background: linear-gradient(135deg, #acb6f3 0%, #8985cf 100%)">
-            <el-icon><OfficeBuilding /></el-icon>
-          </div>
-          <div class="stat-info">
-            <div class="stat-value">{{ stats.classCount }}</div>
-            <div class="stat-label">负责班级</div>
-          </div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-icon violet"><el-icon><OfficeBuilding /></el-icon></div>
+        <div class="stat-info">
+          <b>{{ stats.classCount }}</b>
+          <span>负责班级</span>
         </div>
-      </el-col>
-      <el-col :span="6">
-        <div class="stat-card">
-          <div class="stat-icon" style="background: linear-gradient(135deg, #f4bb6e 0%, #f48d45 100%)">
-            <el-icon><ChatLineSquare /></el-icon>
-          </div>
-          <div class="stat-info">
-            <div class="stat-value">{{ stats.todayTask }}</div>
-            <div class="stat-label">今日任务</div>
-          </div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-icon orange"><el-icon><List /></el-icon></div>
+        <div class="stat-info">
+          <b>{{ stats.activeTask }}</b>
+          <span>进行中任务</span>
         </div>
-      </el-col>
-      <el-col :span="6">
-        <div class="stat-card warning-card" @click="$router.push('/intervention')">
-          <div class="stat-icon" style="background: linear-gradient(135deg, #ff7875 0%, #ff4d4f 100%)">
-            <el-icon><WarningFilled /></el-icon>
-          </div>
-          <div class="stat-info">
-            <div class="stat-value">{{ abnormalStudents.length }}</div>
-            <div class="stat-label">异常预警</div>
-          </div>
+      </div>
+      <div class="stat-card" :class="{ alert: stats.moodFocus > 0 }">
+        <div class="stat-icon red"><el-icon><WarningFilled /></el-icon></div>
+        <div class="stat-info">
+          <b>{{ stats.moodFocus }}</b>
+          <span>情绪需关注</span>
         </div>
-      </el-col>
-    </el-row>
+      </div>
+    </section>
 
-    <el-row :gutter="16" style="margin-top: 16px">
-      <el-col :span="12">
-        <div class="content-card">
-          <div class="card-header">
-            <h3 class="card-title"><el-icon><TrendCharts /></el-icon> 班级心理状态概览</h3>
-          </div>
-          <div class="psychological-overview">
-            <div class="mood-chart">
-              <div class="chart-item">
-                <span class="chart-label">积极</span>
-                <el-progress :percentage="65" :stroke-width="10" color="#52c41a" />
-                <span class="chart-value">65%</span>
-              </div>
-              <div class="chart-item">
-                <span class="chart-label">中性</span>
-                <el-progress :percentage="25" :stroke-width="10" color="#f4bb6e" />
-                <span class="chart-value">25%</span>
-              </div>
-              <div class="chart-item">
-                <span class="chart-label">消极</span>
-                <el-progress :percentage="10" :stroke-width="10" color="#ff7875" />
-                <span class="chart-value">10%</span>
-              </div>
-            </div>
-            <div class="trend-chart">
-              <div class="trend-title">一周心理趋势</div>
-              <div class="trend-chart-container">
-                <svg class="trend-svg" viewBox="0 0 280 100" preserveAspectRatio="none">
-                  <line x1="0" y1="25" x2="280" y2="25" class="grid-line" />
-                  <line x1="0" y1="50" x2="280" y2="50" class="grid-line" />
-                  <line x1="0" y1="75" x2="280" y2="75" class="grid-line" />
-                  
-                  <polyline
-                    :points="trendLinePoints"
-                    class="trend-line"
-                    fill="none"
-                  />
-                  
-                  <circle
-                    v-for="(day, idx) in weekTrend"
-                    :key="'dot-' + idx"
-                    :cx="getDotX(idx)"
-                    :cy="getDotY(day.value)"
-                    r="4"
-                    class="trend-dot"
-                    :fill="day.color"
-                  />
-                </svg>
-                <div class="bar-labels">
-                  <span v-for="(day, idx) in weekTrend" :key="idx" class="bar-label">{{ day.label }}</span>
-                </div>
-              </div>
-            </div>
+    <div class="grid-two">
+      <section class="card">
+        <header class="card-head">
+          <h3>班级情绪与近 7 天研习</h3>
+          <span>数据来自学生档案与 learning_records</span>
+        </header>
+        <div class="mood-bars">
+          <div v-for="m in moodRows" :key="m.key" class="mood-row">
+            <span class="mood-label">{{ m.label }}</span>
+            <div class="mood-track"><em :style="{ width: m.percent + '%', background: m.color }"></em></div>
+            <span class="mood-value">{{ m.count }} 人</span>
           </div>
         </div>
-      </el-col>
-      <el-col :span="12">
-        <div class="content-card">
-          <div class="card-header">
-            <h3 class="card-title"><el-icon><Coin /></el-icon> 积分与互动追踪</h3>
-          </div>
-          <div class="points-tracking">
-            <div class="points-stats">
-              <div class="points-item">
-                <span class="points-num">+1280</span>
-                <span class="points-label">本周加分</span>
-              </div>
-              <div class="points-item">
-                <span class="points-num">-85</span>
-                <span class="points-label">本周扣分</span>
-              </div>
-              <div class="points-item">
-                <span class="points-num">156</span>
-                <span class="points-label">互动次数</span>
-              </div>
-            </div>
-            <div class="activity-list">
-              <div class="activity-title">最近积分变动</div>
-              <div class="activity-item" v-for="act in recentActivities" :key="act.name">
-                <span class="act-name">{{ act.name }}</span>
-                <span class="act-points" :class="act.points > 0 ? 'add' : 'sub'">{{ act.points > 0 ? '+' : '' }}{{ act.points }}</span>
-              </div>
-            </div>
+        <p class="mini-title">近 7 天 AI 研习记录 <b>{{ weekTotal }}</b> 条</p>
+        <div class="week-chart">
+          <div v-for="d in weekTrend" :key="d.label" class="week-col">
+            <span class="week-num">{{ d.value }}</span>
+            <i class="week-bar" :style="{ height: barHeight(d.value) }"></i>
+            <span class="week-label">{{ d.label }}</span>
           </div>
         </div>
-      </el-col>
-    </el-row>
+        <p v-if="!weekTotal" class="card-empty">近 7 天还没有学生产生 AI 研习记录。</p>
+      </section>
 
-    <el-row :gutter="16" style="margin-top: 16px">
-      <el-col :span="16">
-        <div class="content-card">
-          <div class="card-header">
-            <h3 class="card-title">快捷入口</h3>
-          </div>
-          <div class="quick-links">
-            <div class="quick-item" v-for="item in quickItems" :key="item.path" @click="$router.push(item.path)">
-              <div class="quick-icon">
-                <el-icon><component :is="item.icon" /></el-icon>
-              </div>
-              <span>{{ item.name }}</span>
-            </div>
-          </div>
+      <section class="card">
+        <header class="card-head">
+          <h3>经验与互动</h3>
+          <span>累计 {{ pointsSummary.total }} 次变动</span>
+        </header>
+        <div class="points-row">
+          <div><b class="add">+{{ pointsSummary.add }}</b><span>累计加经验</span></div>
+          <div><b class="sub">-{{ pointsSummary.sub }}</b><span>累计扣经验</span></div>
+          <div><b>{{ pointsSummary.total }}</b><span>变动条数</span></div>
         </div>
-      </el-col>
-      <el-col :span="8">
-        <div class="content-card">
-          <div class="card-header">
-            <h3 class="card-title">今日日程</h3>
-          </div>
-          <div class="schedule-list">
-            <div class="schedule-item" v-for="(item, index) in schedule" :key="index">
-              <div class="schedule-time">{{ item.time }}</div>
-              <div class="schedule-dot"></div>
-              <div class="schedule-content">
-                <div class="schedule-title">{{ item.title }}</div>
-                <div class="schedule-desc">{{ item.desc }}</div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </el-col>
-    </el-row>
+        <p class="mini-title">最近经验变动</p>
+        <ul class="activity-list">
+          <li v-for="(a, i) in recentActivities" :key="i">
+            <span class="act-name">{{ a.name }}</span>
+            <b :class="a.points > 0 ? 'add' : 'sub'">{{ a.points > 0 ? '+' : '' }}{{ a.points }}</b>
+          </li>
+        </ul>
+        <p v-if="!recentActivities.length" class="card-empty">还没有经验变动记录。</p>
+      </section>
+    </div>
 
-    <el-row :gutter="16" style="margin-top: 16px">
-      <el-col :span="12">
-        <div class="content-card">
-          <div class="card-header">
-            <h3 class="card-title">班级积分概览</h3>
-            <el-button type="primary" link @click="$router.push('/student/list')">查看详情</el-button>
-          </div>
-          <div class="class-list">
-            <div class="class-item" v-for="cls in classes" :key="cls.id">
-              <div class="class-info">
-                <span class="class-name">{{ cls.name }}</span>
-                <span class="class-students">{{ cls.studentCount }}人</span>
-              </div>
-              <div class="class-progress">
-                <el-progress :percentage="cls.attendence" :stroke-width="6" :show-text="false" />
-              </div>
-              <div class="class-points">
-                <span class="points-value">{{ cls.totalPoints }}</span>
-              </div>
-            </div>
-          </div>
+    <div class="grid-two">
+      <section class="card">
+        <header class="card-head"><h3>快捷入口</h3></header>
+        <div class="quick-grid">
+          <router-link v-for="q in quickItems" :key="q.path" :to="q.path" class="quick-item">
+            <el-icon><component :is="q.icon" /></el-icon>
+            <span>{{ q.name }}</span>
+          </router-link>
         </div>
-      </el-col>
-      <el-col :span="12">
-        <div class="content-card">
-          <div class="card-header">
-            <h3 class="card-title">最近动态</h3>
-          </div>
-          <div class="activity-list1">
-            <div class="activity-item" v-for="(item, index) in activities" :key="index">
-              <el-avatar :size="32" :src="item.avatar" />
-              <div class="activity-content">
-                <div class="activity-text">
-                  <span class="activity-author">{{ item.author }}</span>
-                  {{ item.action }}
-                </div>
-                <div class="activity-time">{{ item.time }}</div>
-              </div>
+      </section>
+
+      <section class="card">
+        <header class="card-head">
+          <h3>进行中的任务</h3>
+          <span>{{ tasks.length }} 个</span>
+        </header>
+        <ul class="task-list">
+          <li v-for="(t, i) in tasks" :key="i">
+            <div class="task-main">
+              <b>{{ t.name }}</b>
+              <span>{{ t.className }} · 截止 {{ t.deadline || '未设置' }}</span>
             </div>
-          </div>
-        </div>
-      </el-col>
-    </el-row>
+            <div class="task-rate">
+              <div class="task-track"><em :style="{ width: t.completion + '%' }"></em></div>
+              <span>{{ t.completion }}%</span>
+            </div>
+          </li>
+        </ul>
+        <p v-if="!tasks.length" class="card-empty">当前没有进行中的任务。</p>
+      </section>
+    </div>
+
+    <div class="grid-two">
+      <section class="card">
+        <header class="card-head">
+          <h3>班级概况</h3>
+          <router-link to="/teacher/points">查看经验管理</router-link>
+        </header>
+        <ul class="class-list">
+          <li v-for="c in classes" :key="c.id">
+            <div class="class-info">
+              <b>{{ c.name }}</b>
+              <span>{{ c.studentCount }} 人 · 总经验 {{ c.totalPoints }}</span>
+            </div>
+            <div class="class-rate">
+              <div class="task-track"><em :style="{ width: c.completion + '%' }"></em></div>
+              <span>{{ c.completion }}%</span>
+            </div>
+          </li>
+        </ul>
+        <p v-if="!classes.length" class="card-empty">还没有负责的班级。</p>
+      </section>
+
+      <section class="card">
+        <header class="card-head">
+          <h3>最近研习动态</h3>
+          <router-link to="/teacher/ai-board">AI 学习看板</router-link>
+        </header>
+        <ul class="activity-list">
+          <li v-for="(a, i) in activities" :key="i">
+            <span class="act-avatar">{{ (a.author || '学')[0] }}</span>
+            <span class="act-name">{{ a.author }} {{ a.action }}</span>
+            <span class="act-time">{{ a.time }}</span>
+          </li>
+        </ul>
+        <p v-if="!activities.length" class="card-empty">还没有研习动态。</p>
+      </section>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { reactive, computed, onMounted } from 'vue'
-import { User, OfficeBuilding, ChatLineSquare, WarningFilled, TrendCharts, Coin, DataAnalysis, DataLine, ChatDotSquare, Setting } from '@element-plus/icons-vue'
+import { computed, onMounted, reactive, ref } from 'vue'
+import { useAppStore } from '../../stores/app'
 import { teacherApi } from '../../api/teacher'
+import {
+  User, OfficeBuilding, List, WarningFilled, Coin,
+  Connection, DataAnalysis, ChatDotSquare
+} from '@element-plus/icons-vue'
 
-const stats = reactive({
-  studentCount: 0,
-  classCount: 0,
-  todayTask: 0,
-  noticeCount: 0
-})
+const store = useAppStore()
+const teacherName = computed(() => store.user?.name || store.user?.username || '老师')
 
+const stats = reactive({ studentCount: 0, classCount: 0, activeTask: 0, moodFocus: 0 })
+const mood = reactive({ good: 0, focus: 0, none: 0 })
+const pointsSummary = reactive({ add: 0, sub: 0, total: 0 })
 const abnormalStudents = reactive<any[]>([])
+const weekTrend = ref<any[]>([])
+const recentActivities = ref<any[]>([])
+const tasks = ref<any[]>([])
+const classes = ref<any[]>([])
+const activities = ref<any[]>([])
 
-const weekTrend = reactive<any[]>([])
-
-const recentActivities = reactive<any[]>([])
-
-const getTrendColor = (value: number) => {
-  if (value >= 80) return '#52c41a'
-  if (value >= 60) return '#f4bb6e'
-  return '#ff7875'
-}
-
-const getDotX = (idx: number) => 20 + idx * 40
-const getDotY = (value: number) => 100 - value
-
-const trendLinePoints = computed(() => {
-  return weekTrend.map((day, idx) => `${getDotX(idx)},${getDotY(day.value)}`).join(' ')
+const greeting = computed(() => {
+  const hour = new Date().getHours()
+  if (hour < 11) return '早上好'
+  if (hour < 18) return '下午好'
+  return '晚上好'
 })
+
+const todayLabel = computed(() => {
+  const now = new Date()
+  return `${now.getMonth() + 1} 月 ${now.getDate()} 日`
+})
+
+const moodTotal = computed(() => mood.good + mood.focus + mood.none)
+const moodScore = computed(() => moodTotal.value ? Math.round((mood.good / moodTotal.value) * 100) : 0)
+
+const moodRows = computed(() => {
+  const total = moodTotal.value || 1
+  return [
+    { key: 'good', label: '状态良好', count: mood.good, color: '#8985cf' },
+    { key: 'focus', label: '需要关注', count: mood.focus, color: '#f48d45' },
+    { key: 'none', label: '未记录', count: mood.none, color: '#cfcbe8' },
+  ].map(m => ({ ...m, percent: Math.round((m.count / total) * 100) }))
+})
+
+const weekTotal = computed(() => weekTrend.value.reduce((sum, d) => sum + (d.value || 0), 0))
+const weekMax = computed(() => Math.max(1, ...weekTrend.value.map(d => d.value || 0)))
+const barHeight = (value: number) => `${Math.round(6 + (value / weekMax.value) * 54)}px`
 
 const quickItems = [
-  { name: '积分管理', icon: User, path: '/student/list' },
-  { name: '班级管理', icon: OfficeBuilding, path: '/student/class' },
-  { name: '干预管理', icon: WarningFilled, path: '/intervention' },
-  { name: '群体智能角色管理', icon: DataAnalysis, path: '/simulate' },
-  { name: '群体趋势预测', icon: DataLine, path: '/predict' },
-  { name: '交流论坛', icon: ChatDotSquare, path: '/forum' },
-  { name: '个人中心', icon: Setting, path: '/profile' }
+  { name: '经验管理', icon: Coin, path: '/teacher/points' },
+  { name: '班级管理', icon: OfficeBuilding, path: '/teacher/classes' },
+  { name: '干预管理', icon: WarningFilled, path: '/teacher/intervention' },
+  { name: '角色网络', icon: Connection, path: '/teacher/role-network' },
+  { name: 'AI 学习看板', icon: DataAnalysis, path: '/teacher/ai-board' },
+  { name: '交流论坛', icon: ChatDotSquare, path: '/teacher/forum' },
 ]
-
-const schedule = reactive<any[]>([])
-
-const classes = reactive<any[]>([])
-
-const activities = reactive<any[]>([])
 
 const loadDashboard = async () => {
   try {
     const data: any = await teacherApi.getDashboard()
     if (data.stats) Object.assign(stats, data.stats)
-    if (Array.isArray(data.abnormalStudents)) {
-      abnormalStudents.splice(0, abnormalStudents.length, ...data.abnormalStudents)
-    }
-    if (Array.isArray(data.weekTrend)) {
-      const trend = data.weekTrend.map((d: any) => ({ ...d, color: getTrendColor(d.value) }))
-      weekTrend.splice(0, weekTrend.length, ...trend)
-    }
-    if (Array.isArray(data.recentActivities)) {
-      recentActivities.splice(0, recentActivities.length, ...data.recentActivities)
-    }
-    if (Array.isArray(data.schedule)) {
-      schedule.splice(0, schedule.length, ...data.schedule)
-    }
-    if (Array.isArray(data.classes)) {
-      classes.splice(0, classes.length, ...data.classes)
-    }
-    if (Array.isArray(data.activities)) {
-      activities.splice(0, activities.length, ...data.activities)
-    }
+    if (data.mood) Object.assign(mood, data.mood)
+    if (data.pointsSummary) Object.assign(pointsSummary, data.pointsSummary)
+    abnormalStudents.splice(0, abnormalStudents.length, ...(data.abnormalStudents || []))
+    weekTrend.value = Array.isArray(data.weekTrend) ? data.weekTrend : []
+    recentActivities.value = Array.isArray(data.recentActivities) ? data.recentActivities : []
+    tasks.value = Array.isArray(data.tasks) ? data.tasks : []
+    classes.value = Array.isArray(data.classes) ? data.classes : []
+    activities.value = Array.isArray(data.activities) ? data.activities : []
   } catch (e) {
-    // 接口失败时保持页面可用，使用默认空值
+    // 接口失败时保持页面可用，全部展示空值
   }
 }
 
-onMounted(() => {
-  loadDashboard()
-})
+onMounted(loadDashboard)
 </script>
 
 <style scoped>
-.dashboard { padding: 0; }
+.dashboard { display: flex; flex-direction: column; gap: 12px; }
 
-.welcome-banner {
-  background: linear-gradient(135deg, #f48d45 0%, #f4bb6e 100%);
-  border-radius: 12px;
-  padding: 20px 24px;
-  margin-bottom: 16px;
-  box-shadow: 0 4px 12px rgba(244, 141, 69, 0.3);
-}
-
-.banner-content {
+.hero {
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 18px 24px;
+  border-radius: 14px;
+  background: linear-gradient(120deg, #8985cf 0%, #7773c2 55%, #6c66b8 100%);
+  box-shadow: 0 10px 26px rgba(108, 102, 184, 0.24);
+  color: #fff;
 }
-
-.banner-text h2 { margin: 0 0 4px 0; font-size: 20px; font-weight: 600; color: #fff; }
-.banner-text p { margin: 0; font-size: 13px; color: rgba(255,255,255,0.9); }
-
-.psychological-score {
-  background: rgba(255,255,255,0.2);
-  padding: 8px 16px;
-  border-radius: 8px;
+.hero-eyebrow { margin: 0 0 6px; font-size: 12px; letter-spacing: .08em; color: rgba(255,255,255,.78); }
+.hero-copy h2 { margin: 0 0 6px; font-size: 21px; font-weight: 600; }
+.hero-sub { margin: 0; font-size: 13px; color: rgba(255,255,255,.86); }
+.hero-side {
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
+  padding: 10px 22px;
+  border-radius: 12px;
+  background: rgba(255,255,255,.16);
+  border: 1px solid rgba(255,255,255,.28);
 }
+.hero-side-label { font-size: 12px; color: rgba(255,255,255,.82); }
+.hero-side b { font-size: 24px; line-height: 1.3; }
+.hero-side-note { font-size: 11px; color: rgba(255,255,255,.75); }
 
-.score-label { font-size: 12px; color: rgba(255,255,255,0.9); }
-.score-value { font-size: 16px; font-weight: 600; color: #fff; }
-
-.warning-banner {
-  background: #fff2f0;
-  border: 1px solid #ffccc7;
-  border-radius: 8px;
-  padding: 12px 16px;
-  margin-bottom: 16px;
+.warning-strip {
   display: flex;
   align-items: center;
   gap: 8px;
-  color: #ff4d4f;
-  font-size: 14px;
-}
-
-.warning-banner .el-icon { color: #ff4d4f; }
-
-.stat-card {
-  background: #fff;
+  padding: 10px 16px;
   border-radius: 10px;
-  padding: 16px;
+  background: #fff6f2;
+  border: 1px solid #ffd8c7;
+  color: #b5572f;
+  font-size: 13px;
+}
+.warning-strip a { margin-left: auto; color: #6c66b8; text-decoration: none; font-weight: 600; }
+.warning-strip a:hover { text-decoration: underline; }
+
+.stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.stat-card {
   display: flex;
   align-items: center;
   gap: 12px;
-  border: 1px solid #E8E0F0;
+  padding: 12px 16px;
+  background: #fff;
+  border: 1px solid #e8e0f0;
+  border-radius: 12px;
 }
-
+.stat-card.alert { border-color: #ffd8c7; }
 .stat-icon {
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 20px;
-  color: #fff;
+  width: 40px; height: 40px; border-radius: 10px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 18px; color: #fff;
 }
+.stat-icon.purple { background: linear-gradient(135deg, #acb6f3, #8985cf); }
+.stat-icon.violet { background: linear-gradient(135deg, #c3bdf0, #8985cf); }
+.stat-icon.orange { background: linear-gradient(135deg, #f4bb6e, #f48d45); }
+.stat-icon.red { background: linear-gradient(135deg, #ff9d8a, #f4644d); }
+.stat-info b { display: block; font-size: 22px; line-height: 1.2; color: #3f3a6b; }
+.stat-info span { font-size: 12px; color: #8b87a8; }
 
-.stat-info { flex: 1; }
-.stat-value { font-size: 24px; font-weight: 700; color: #333; }
-.stat-label { font-size: 12px; color: #999; margin-top: 2px; }
+.grid-two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 
-.stat-card.warning-card { cursor: pointer; transition: transform 0.2s; }
-.stat-card.warning-card:hover { transform: translateY(-2px); }
-
-.content-card { background: #fff; border-radius: 10px; border: 1px solid #E8E0F0; height: 269px; box-sizing: border-box; }
-
-.psychological-overview {
-  padding: 16px;
-  display: flex;
-  gap: 24px;
+.card {
+  background: #fff;
+  border: 1px solid #e8e0f0;
+  border-radius: 12px;
+  padding: 14px 16px;
+  min-width: 0;
 }
+.card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.card-head h3 { margin: 0; font-size: 14px; font-weight: 600; color: #3f3a6b; }
+.card-head span { font-size: 11.5px; color: #9a96b4; }
+.card-head a { font-size: 12px; color: #6c66b8; text-decoration: none; }
+.card-head a:hover { text-decoration: underline; }
 
-.mood-chart { flex: 1; }
-.chart-item {
+.mood-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.mood-label { width: 62px; font-size: 12px; color: #6f6b93; }
+.mood-track { flex: 1; height: 8px; border-radius: 999px; background: #f1eef8; overflow: hidden; }
+.mood-track em { display: block; height: 100%; border-radius: 999px; transition: width .4s; }
+.mood-value { width: 48px; text-align: right; font-size: 12px; color: #3f3a6b; }
+
+.mini-title { margin: 14px 0 8px; font-size: 12px; color: #8b87a8; }
+.mini-title b { color: #6c66b8; font-size: 14px; }
+
+.week-chart { display: flex; align-items: flex-end; gap: 8px; height: 84px; padding: 0 2px; }
+.week-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 4px; height: 100%; }
+.week-num { font-size: 11px; color: #6f6b93; }
+.week-bar { width: 62%; max-width: 26px; border-radius: 6px 6px 2px 2px; background: linear-gradient(180deg, #acb6f3, #8985cf); }
+.week-label { font-size: 10.5px; color: #9a96b4; }
+
+.points-row { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0 10px; border-bottom: 1px dashed #ece7f6; }
+.points-row div { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.points-row b { font-size: 20px; color: #3f3a6b; }
+.points-row b.add { color: #4a7f5e; }
+.points-row b.sub { color: #b5572f; }
+.points-row span { font-size: 11.5px; color: #9a96b4; }
+
+.activity-list { list-style: none; margin: 0; padding: 0; max-height: 118px; overflow-y: auto; }
+.activity-list li {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 12px;
+  padding: 5px 0;
+  border-bottom: 1px solid #f4f1fa;
+  font-size: 12.5px;
 }
-
-.chart-label { width: 40px; font-size: 13px; color: #666; }
-.chart-item .el-progress { flex: 1; }
-.chart-value { width: 36px; font-size: 13px; color: #333; font-weight: 500; text-align: right; }
-
-.trend-chart { flex: 1; border-left: 1px solid #f0f0f0; padding-left: 24px; }
-.trend-title { font-size: 13px; color: #999; margin-bottom: 12px; }
-.trend-chart-container {
-  height: 100px;
-  position: relative;
+.activity-list li:last-child { border-bottom: none; }
+.act-name { flex: 1; color: #4a4674; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.act-name b { font-weight: 600; }
+.activity-list b.add { color: #4a7f5e; }
+.activity-list b.sub { color: #b5572f; }
+.act-avatar {
+  width: 24px; height: 24px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  background: #f1eef8; color: #6c66b8; font-size: 12px; font-weight: 600;
 }
+.act-time { font-size: 11px; color: #a8a4c0; flex-shrink: 0; }
 
-.trend-svg {
-  width: 100%;
-  height: 85px;
-}
-
-.grid-line {
-  stroke: #f0f0f0;
-  stroke-width: 1;
-}
-
-.trend-line {
-  stroke: #8985cf;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.trend-dot {
-  stroke: #fff;
-  stroke-width: 2;
-}
-
-.bar-labels {
-  display: flex;
-  justify-content: space-between;
-  padding: 0 10px;
-}
-
-.bar-label { font-size: 12px; color: #999; }
-
-.points-tracking { padding: 16px; }
-.points-stats {
-  display: flex;
-  justify-content: space-around;
-  margin-bottom: 16px;
-}
-
-.points-item {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-}
-
-.points-num {
-  font-size: 20px;
-  font-weight: 600;
-  color: #333;
-}
-
-.points-label { font-size: 12px; color: #999; }
-
-.activity-list { font-size: 13px; max-height: 120px; overflow-y: auto; }
-.activity-list1 { font-size: 13px; max-height: 100%; overflow-y: auto; }
-.activity-title { color: #999; margin-bottom: 8px; }
-.activity-item {
-  display: flex;
-  justify-content: space-between;
-  padding: 6px 0;
-  border-bottom: 1px solid #f5f5f5;
-}
-
-.act-points.add { color: #52c41a; }
-.act-points.sub { color: #ff4d4f; }
-
-.card-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 12px 16px;
-  border-bottom: 1px solid #E8E0F0;
-}
-
-.card-title { margin: 0; font-size: 14px; font-weight: 600; color: #333; }
-
-.quick-links { display: flex; flex-wrap: wrap; padding: 16px; gap: 12px; height: 160px; box-sizing: border-box; }
-
+.quick-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .quick-item {
-  flex: 1;
   display: flex;
-  flex-direction: column;
   align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 12px 8px;
-  background: #fafafa;
-  border-radius: 8px;
-  cursor: pointer;
-  transition: all 0.2s;
-  height: 100%;
+  gap: 8px;
+  padding: 12px 12px;
+  border-radius: 10px;
+  background: #faf8ff;
+  border: 1px solid #ece7f6;
+  color: #4a4674;
+  font-size: 12.5px;
+  text-decoration: none;
+  transition: all .2s;
 }
+.quick-item:hover { background: #f1eef8; border-color: #d8d1ee; color: #4c4780; }
+.quick-item .el-icon { font-size: 17px; color: #8985cf; }
 
-.quick-item:hover { background: #F5F3FF; }
-.quick-icon { width: 36px; height: 36px; border-radius: 8px; background: #F5F3FF; display: flex; align-items: center; justify-content: center; font-size: 18px; color: #f48d45; }
-.quick-item span { font-size: 12px; color: #555; }
-
-.schedule-list { padding: 8px 16px; }
-
-.schedule-item { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; position: relative; }
-
-.schedule-item:not(:last-child)::after {
-  content: ''; position: absolute; left: 38px; top: 28px; bottom: -8px; width: 2px; background: #E8E0F0;
+.task-list, .class-list { list-style: none; margin: 0; padding: 0; max-height: 168px; overflow-y: auto; }
+.task-list li, .class-list li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid #f4f1fa;
 }
+.task-list li:last-child, .class-list li:last-child { border-bottom: none; }
+.task-main { flex: 1; min-width: 0; }
+.task-main b { display: block; font-size: 13px; color: #3f3a6b; }
+.task-main span { font-size: 11.5px; color: #9a96b4; }
+.task-rate, .class-rate { display: flex; align-items: center; gap: 8px; width: 140px; flex-shrink: 0; }
+.task-track { flex: 1; height: 6px; border-radius: 999px; background: #f1eef8; overflow: hidden; }
+.task-track em { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #acb6f3, #8985cf); }
+.task-rate span, .class-rate span { width: 34px; text-align: right; font-size: 12px; color: #4a4674; }
+.class-info { flex: 1; min-width: 0; }
+.class-info b { display: block; font-size: 13px; color: #3f3a6b; }
+.class-info span { font-size: 11.5px; color: #9a96b4; }
 
-.schedule-time { font-size: 12px; font-weight: 500; color: #f48d45; min-width: 38px; }
-.schedule-dot { width: 8px; height: 8px; border-radius: 50%; background: #f48d45; margin-top: 4px; flex-shrink: 0; }
-.schedule-content { flex: 1; }
-.schedule-title { font-size: 13px; font-weight: 500; color: #333; }
-.schedule-desc { font-size: 11px; color: #999; margin-top: 2px; }
+.card-empty { margin: 10px 0 0; font-size: 12px; color: #a8a4c0; }
 
-.class-list { padding: 8px 16px; }
-
-.class-item { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid #f5f5f5; }
-.class-item:last-child { border-bottom: none; }
-.class-info { width: 100px; }
-.class-name { display: block; font-size: 13px; font-weight: 500; color: #333; }
-.class-students { font-size: 11px; color: #999; }
-.class-progress { flex: 1; }
-.class-points { text-align: right; min-width: 60px; }
-.points-value { font-size: 16px; font-weight: 600; color: #f48d45; }
-
-.activity-list { padding: 8px 16px; }
-
-.activity-item { display: flex; align-items: center; gap: 10px; padding: 8px 0; }
-.activity-content { flex: 1; }
-.activity-text { font-size: 12px; color: #555; }
-.activity-author { font-weight: 500; color: #333; }
-.activity-time { font-size: 11px; color: #999; margin-top: 2px; }
+@media (max-width: 1280px) {
+  .hero { flex-direction: column; align-items: flex-start; }
+  .hero-side { align-self: stretch; flex-direction: row; justify-content: space-between; gap: 12px; }
+}
 </style>
